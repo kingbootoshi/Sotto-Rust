@@ -4,14 +4,14 @@ import PackageDescription
 let package = Package(
     name: "Sotto",
     platforms: [.macOS("15.0")],
+    products: [.library(name: "SottoASR", type: .dynamic, targets: ["SottoASR"])],
     dependencies: [
-        .package(url: "https://github.com/FluidInference/FluidAudio.git", from: "0.15.6")
+        .package(url: "https://github.com/FluidInference/FluidAudio.git", exact: "0.15.6")
     ],
     targets: [
-        .executableTarget(
-            name: "Sotto",
-            dependencies: [.product(name: "FluidAudio", package: "FluidAudio")],
-            path: "Sources/Sotto"
+        .target(
+            name: "SottoASR",
+            dependencies: [.product(name: "FluidAudio", package: "FluidAudio")]
         )
     ]
 )

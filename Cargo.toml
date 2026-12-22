@@ -1,0 +1,27 @@
+[workspace]
+members = ["macos"]
+default-members = [".", "macos"]
+resolver = "2"
+
+[package]
+name = "sotto"
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.100"
+autobins = false
+
+[package.metadata.verus]
+verify = true
+
+[lib]
+path = "src/lib.rs"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_only)', 'cfg(verus_keep_ghost)', 'cfg(verus_keep_ghost_body)', 'cfg(pdd_refute, values(any()))'] }
+
+[dependencies]
+vstd = { git = "https://github.com/verus-lang/verus.git", rev = "f823b28ad5034dfc7cd88674241558cf543682e0" }
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
