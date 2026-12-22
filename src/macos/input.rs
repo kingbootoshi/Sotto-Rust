@@ -48,6 +48,18 @@ pub fn hint() -> String {
 
 thread_local! { static HELD: Cell<Option<(u16,usize)>> = const { Cell::new(None) }; }
 
+fn modifier_time(key: (u16, usize), down: bool, seconds: f64) -> Option<u64> {
+    if down == HELD.get().is_some() {
+        return None;
+    }
+    let ns = (seconds * 1_000_000_000.).round();
+    if !(1.0..u64::MAX as f64).contains(&ns) {
+        return None;
+    }
+    HELD.set(down.then_some(key));
+    Some(ns as u64)
+}
+
 unsafe fn monitor(event: *mut AnyObject) {
     let code: u16 = msg_send![event, keyCode];
     let kind: usize = msg_send![event, type];
@@ -66,11 +78,10 @@ unsafe fn monitor(event: *mut AnyObject) {
     }
     let flags: usize = msg_send![event, modifierFlags];
     let down = flags & mask != 0;
-    if down == HELD.get().is_some() {
-        return;
+    let seconds: f64 = msg_send![event, timestamp];
+    if let Some(at_ns) = modifier_time((target, mask), down, seconds) {
+        app::edge(down, at_ns);
     }
-    HELD.set(down.then_some((target, mask)));
-    app::edge(down);
 }
 
 pub fn install() {
@@ -83,5 +94,31 @@ pub fn install() {
         });
         let _: *mut AnyObject = msg_send![class!(NSEvent), addGlobalMonitorForEventsMatchingMask: mask, handler: &*global];
         let _: *mut AnyObject = msg_send![class!(NSEvent), addLocalMonitorForEventsMatchingMask: mask, handler: &*local];
+    }
+}
+
+#[test]
+fn invalid_and_duplicate_edges_leave_the_held_key_unchanged() {
+    let key = (54, 1 << 20);
+    for seconds in [f64::NAN, f64::INFINITY, -1., 0., f64::MAX] {
+        assert_eq!(modifier_time(key, true, seconds), None);
+        assert_eq!(HELD.get(), None);
+        assert_eq!(modifier_time(key, true, 10. + 0.6e-9), Some(10_000_000_001));
+        assert_eq!(modifier_time(key, true, 10.4), None);
+        assert_eq!(modifier_time(key, false, seconds), None);
+        assert_eq!(HELD.get(), Some(key));
+        assert_eq!(modifier_time(key, false, 10.45), Some(10_450_000_000));
+        assert_eq!(modifier_time(key, false, 11.), None);
+    }
+}
+
+#[test]
+fn modifier_seconds_round_to_the_hold_boundary_at_long_uptimes() {
+    let key = (54, 1 << 20);
+    for ms in [449_u64, 450, 451] {
+        let start = 1_234_567.891;
+        let down = modifier_time(key, true, start).unwrap();
+        let up = modifier_time(key, false, start + ms as f64 / 1000.).unwrap();
+        assert_eq!(up - down, ms * 1_000_000);
     }
 }

@@ -35,8 +35,10 @@ transcript and tells you to paste it yourself.
 | Turbo Streak | 28 ms | 102 ms | none |
 | Plasma Lance | 15 ms | 95 ms | 120 ms |
 
-These are intended durations, not measured display times. The waveform
-requests `60 Hz` updates. Flights request `120 Hz` and use elapsed time.
+These are intended durations, not measured display times. Listening
+requests `60 Hz` updates. Each tick reads the latest 26 complete windows
+and previews any partial window without adding it to history. The merge
+and flight request `120 Hz` updates and use elapsed time.
 
 ## Build and entry points
 
@@ -81,23 +83,82 @@ original app files, not runtime dependencies.
 It needs `PDD` set to the kit's `bin/pdd-kit.mjs`, Node, Java, TLC,
 Verus `0.2026.11.29.f823b28` and the macOS `trash` command.
 
-`proof/Sotto.tla` models two takes, one shared clipboard, delayed work,
-one restart and bounded retries. TLC explored `9,835` distinct states.
-Eventual release assumes progress from callbacks, recording and timers.
-Removing each of four guards produced a counterexample: wrong text,
-wrong dispatch, stale hide or unsafe retry.
+`proof/Sotto.tla` models two takes, delayed delivery, one restart and
+bounded retries. TLC checked `11,543` distinct states. The model checks
+ownership across delayed callbacks, impact and paste. A restart may
+cancel a flight. Progress requires fair scheduling.
 
-Verus checks the production Rust decisions in `core/mod.rs`. These include
-state changes, audio retention, claims, overlay ownership, single impact,
-paste eligibility, level buffer indexing and WAV chunk bounds. The gate
-also checks that duplicate claims, duplicate impacts and stale hides fail.
+`proof/Capture.tla` covers two takes with up to three callbacks each,
+two writer slots and `60,678` distinct states. It checks ordered drain,
+failure on loss, fresh levels and reset between takes. Sample age assumes
+bounded callback, publication and UI delays. This is not a display bound.
+Each of ten guard removals must produce its own counterexample.
+
+Verus checks the production decisions in `src/core/mod.rs`. These include
+tap and hold timing, audio retention, claims, overlay ownership, impact,
+paste eligibility, latest-window selection, ring slots and WAV bounds.
+The gate rejects five false claims about timing, freshness and ownership.
+PDD also checks the trust account, including compiler-derived equality.
 
 This is not a proof of the whole executable. The model does not prove that
 every framework callback matches a modeled event. Native controls, audio
 devices, disk I/O, the Swift bridge, model output, rendering, scheduling
 and the receiving app still need tests on the Mac.
 
-## Release measurements
+## Rust responsiveness
+
+Matched release probes on one Mac compared this change with `aa6c477846`.
+Times are median / p95 in milliseconds. These are measurements, not
+guarantees or a `100x` speedup.
+
+| App-only display capture at 120 Hz | Before | After |
+|---|---:|---:|
+| Local Right Command event to Listening pixels | 21.09 / 26.21 | 21.30 / 25.45 |
+| Signal onset to matching rightmost bar | No match | 30.35 / 39.84 |
+| Audio callback to matching bar | No match | 24.80 / 34.68 |
+| Merge to first visible shrink | 28.24 / 36.20 | 26.26 / 32.78 |
+| Launch to first visible movement | 37.34 / 61.60 | 38.05 / 62.16 |
+
+Each build ran 80 local inputs. A 5 ms pulse ended the second 100 ms
+audio block after silence. The old rightmost bar stayed at 3 pixels.
+The new bar reached the expected 26 pixels in all 80 runs. Neither
+the `16.7 ms` panel goal nor the `25 ms` signal goal was met.
+These are captured frames, not physical key or microphone measurements.
+
+The motion probe used a fixed 100 ms wait, not recognition. Each build
+ran 20 launches per style and 20 overlapping pairs. Each of 100 launches
+had one impact. The median gap between changed head positions was
+`8.33 ms` in each group. The p95 gap was about `16.67 ms`. Capture
+also skipped frames. The recordings do not show a clear smoothness gain.
+
+| Local transcription and insertion | Before | After | Median speed ratio |
+|---|---:|---:|---:|
+| Press to first injected sample | 7.387 / 10.894 | 7.087 / 9.440 | 1.04x |
+| First sample to first write | 1.029 / 5.309 | 0.728 / 4.491 | 1.41x |
+| Stop to WAV ready | 0.578 / 0.810 | 0.548 / 0.920 | 1.05x |
+| WAV ready to enqueue | 1.065 / 1.363 | 0.106 / 0.341 | 10.09x |
+| Stop to recognition start | 1.826 / 3.288 | 0.932 / 2.702 | 1.96x |
+| Key release to recognition start | 1.979 / 3.514 | 1.117 / 2.926 | 1.77x |
+| Recognition before vocabulary | 118.964 / 127.493 | 117.199 / 125.500 | 1.02x |
+| Vocabulary | 0.168 / 0.246 | 0.124 / 0.159 | 1.36x |
+| Text to save | 0.715 / 1.353 | 0.724 / 0.938 | 0.99x |
+| Paste trigger to end of posting | 10.410 / 11.586 | 0.257 / 0.307 | 40.57x |
+| Stop to private text view | 128.285 / 138.284 | 122.815 / 131.509 | 1.04x |
+| Key release to private text view | 128.436 / 138.434 | 122.969 / 131.651 | 1.04x |
+
+The four blocks ran in baseline, change, change, baseline order. Each
+build had 20 fresh and 20 reused capture starts after v2 became ready.
+All 80 takes preserved the same 27,122 samples and words. Both builds
+logged a model shape warning. The first baseline block also reported a
+model recompile. These times exclude startup.
+
+The stop handler met its `1 ms` median goal for starting recognition.
+Private receipt missed `100 ms`. Recognition alone took longer.
+Posting all events is not the same as receiving text. This test used
+Instant mode and a private text view, not another app or the system
+clipboard. Ratios compare unrounded medians.
+
+## Original port measurements
 
 These are separate runs on one Mac. Times are median / 95th percentile
 in milliseconds. Each build took the same 1.70 s audio clip 40 times,

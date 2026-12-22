@@ -1,6 +1,6 @@
 ---------------------------- MODULE Sotto ----------------------------
 EXTENDS Naturals
-CONSTANTS Reassert, GuardDispatch, GuardHide, GuardRetry
+CONSTANTS Reassert, GuardDispatch, GuardHide, GuardRetry, GuardImpact, GuardAdvance, GuardPublication
 
 \* Two chronological takes, one process restart, one manual retry per failed
 \* attempt. A restart loses in-memory work, not the WAV or a posted paste.
@@ -9,14 +9,17 @@ Capturing == {"permission","released","recording","closing"}
 Queued == {"queued","save","retry"}
 Running == {"live","history","retrying"}
 Pasting == {"instant","waiting"}
+Claimed == {"holdingFlight","holding"}
+Airborne == {"instant","arriving","flying","holdingFlight"}
 Terminal == {"done","failed","kept"}
-VARIABLES phase, pressed, capture, engine, restarted, overlay, hides, head, clip, sent, bad
-vars == <<phase,pressed,capture,engine,restarted,overlay,hides,head,clip,sent,bad>>
+VARIABLES phase, pressed, capture, engine, restarted, overlay, hides, head, clip, sent, bad, impacts
+vars == <<phase,pressed,capture,engine,restarted,overlay,hides,head,clip,sent,bad,impacts>>
 
 Init == /\ phase = [t \in T |-> "new"]
         /\ pressed = FALSE /\ capture = 0 /\ engine = 0 /\ restarted = FALSE
         /\ overlay = 0 /\ hides = {}
         /\ head = 0 /\ clip = 0 /\ sent = {} /\ bad = "ok"
+        /\ impacts = {}
 
 Set(t,p) == phase' = [phase EXCEPT ![t] = p]
 Job(t) == t + (IF phase[t] \in {"retry","retrying"} THEN 2 ELSE 0)
@@ -101,7 +104,9 @@ Result(t,callback) ==
         (GuardRetry \/ phase[t] # "retrying" \/ callback + 2 # engine))
     THEN UNCHANGED vars
     ELSE /\ engine' = 0
-         /\ bad' = IF callback # engine THEN "retry" ELSE bad
+         /\ LET blocked == phase[t] = "live" /\ (IF head = 0 THEN FALSE ELSE phase[head] \in Claimed)
+            IN /\ GuardPublication => ~blocked
+               /\ bad' = IF callback # engine THEN "retry" ELSE IF blocked THEN "publication" ELSE bad
          /\ \E outcome \in {"error","empty","copyFailed","copied","instant","impact"}:
              LET live == phase[t] = "live"
                  copy == live /\ outcome \in {"copied","instant","impact"}
@@ -119,23 +124,46 @@ Result(t,callback) ==
          /\ UNCHANGED <<pressed,capture,restarted,sent>>
 
 Arrive(t) ==
-    IF phase[t] \notin {"instant","arriving","flying"} THEN UNCHANGED vars
-    ELSE /\ Set(t, IF phase[t] = "arriving" THEN "done" ELSE "waiting")
-         /\ head' = IF phase[t] = "flying" /\ head = 0 THEN t ELSE head
-         /\ UNCHANGED <<pressed,capture,engine,restarted,overlay,hides,clip,sent,bad>>
+    IF phase[t] \in Airborne THEN
+        /\ Set(t, CASE phase[t] = "arriving" -> "done"
+                    [] phase[t] = "holdingFlight" -> "holding"
+                    [] OTHER -> "waiting")
+        /\ head' = IF phase[t] = "flying" /\ head = 0 THEN t ELSE head
+        /\ impacts' = impacts \cup {t}
+        /\ bad' = IF t \in impacts THEN "impact" ELSE bad
+        /\ UNCHANGED <<pressed,capture,engine,restarted,overlay,hides,clip,sent>>
+    ELSE IF t \in impacts /\ ~GuardImpact THEN
+        /\ bad' = "impact"
+        /\ UNCHANGED <<phase,pressed,capture,engine,restarted,overlay,hides,head,clip,sent,impacts>>
+    ELSE UNCHANGED vars
+
+Following == IF phase[3-head] \in Pasting THEN 3-head ELSE 0
 
 \* A callback for the previous head cannot pop the next item. Reassertion
 \* and posting are one main-thread action, after any modifier wait.
 Dispatch(callback) ==
-    IF head = 0 \/ (GuardDispatch /\ callback # head) THEN UNCHANGED vars
-    ELSE /\ Set(head, IF phase[head] = "instant" THEN "arriving" ELSE "done")
-         /\ head' = IF phase[3-head] \in Pasting THEN 3-head ELSE 0
-         /\ \E posted \in BOOLEAN:
+    IF head = 0 \/ phase[head] \in Claimed \/ (GuardDispatch /\ callback # head)
+    THEN UNCHANGED vars
+    ELSE /\ \E posted \in BOOLEAN:
+             /\ Set(head, IF posted THEN
+                            IF phase[head] = "instant" THEN "holdingFlight" ELSE "holding"
+                          ELSE IF phase[head] = "instant" THEN "arriving" ELSE "done")
+             /\ head' = IF posted THEN head ELSE Following
              /\ clip' = IF posted /\ Reassert THEN head ELSE clip
              /\ sent' = IF posted THEN sent \cup {head} ELSE sent
              /\ bad' = IF callback # head THEN "dispatch"
                        ELSE IF posted /\ (clip' # head \/ head \in sent) THEN "paste" ELSE bad
          /\ UNCHANGED <<pressed,capture,engine,restarted,overlay,hides>>
+
+\* Only the timer for this successful post may release its claim.
+Advance(callback) ==
+    IF head = 0 \/ phase[head] \notin Claimed \/ (GuardAdvance /\ callback # head)
+    THEN UNCHANGED vars
+    ELSE /\ Set(head, IF phase[head] = "holdingFlight" THEN "arriving" ELSE "done")
+         /\ head' = Following
+         /\ bad' = IF callback # head THEN "advance" ELSE bad
+         /\ UNCHANGED <<pressed,capture,engine,restarted,overlay,hides,clip,sent>>
+
 ManualCopy == /\ clip' \in T
               /\ UNCHANGED <<phase,pressed,capture,engine,restarted,overlay,hides,head,sent,bad>>
 
@@ -147,30 +175,39 @@ Progress(t) ==
        /\ \/ Stop(t,~pressed)
           \/ \E reason \in {"escape","blip","startFailed"} : Finish(t,reason,pressed)
     \/ /\ capture = t /\ phase[t] = "closing" /\ Stop(t,FALSE)
-    \/ Recover(t) \/ Run(t) \/ Result(t,Job(t)) \/ Arrive(t)
-    \/ /\ head = t /\ Dispatch(t)
+    \/ Recover(t) \/ Run(t) \/ Result(t,Job(t))
+    \/ /\ head = t /\ (Dispatch(t) \/ Advance(t))
 Timers == \E g \in hides : Hide(g)
-Next ==
+NonImpact ==
     \/ Restart \/ ManualCopy \/ Timers
     \/ Edge(TRUE,FALSE) \/ Edge(FALSE,FALSE) \/ Edge(FALSE,TRUE)
     \/ \E t \in T :
         \/ Progress(t) \/ Interrupt(t) \/ Retry(t)
         \/ /\ t \in sent /\ Dispatch(t)
+        \/ /\ t \in sent /\ Advance(t)
         \/ \E callback \in 1..8 : Result(t,callback)
 
-Spec == Init /\ [][Next]_vars /\ (\A t \in T : WF_vars(Progress(t))) /\ WF_vars(Timers)
+Next == (NonImpact /\ UNCHANGED impacts) \/ (\E t \in T : Arrive(t))
+Spec == Init /\ [][Next]_vars /\ WF_vars(Timers /\ UNCHANGED impacts)
+        /\ \A t \in T : WF_vars(Progress(t) /\ UNCHANGED impacts) /\ WF_vars(Arrive(t))
 Safe ==
     /\ bad = "ok" /\ sent \subseteq T
     /\ capture \in 0..2 /\ engine \in 0..8 /\ overlay \in 0..4 /\ hides \subseteq 1..4
     /\ engine = 0 \/ (\E t \in T : engine = Job(t))
-    /\ head = 0 <=> (\A t \in T : phase[t] \notin Pasting)
-    /\ head # 0 => phase[head] \in Pasting
+    /\ head = 0 <=> (\A t \in T : phase[t] \notin (Pasting \cup Claimed))
+    /\ head # 0 => phase[head] \in (Pasting \cup Claimed)
+    /\ impacts \subseteq T
     /\ \A t \in T :
         /\ (capture = t) <=> (phase[t] \in Capturing)
         /\ (engine = Job(t)) <=> (phase[t] \in Running)
         /\ phase[t] \in {"recording","closing"} => overlay = t
-        /\ t \in sent => phase[t] \in {"arriving","done"}
+        /\ t \in sent => phase[t] \in ({"arriving","done"} \cup Claimed)
+        /\ phase[t] \in Claimed => head = t /\ t \in sent
+        /\ phase[t] \in Airborne => t \notin impacts
+        /\ phase[t] \in {"waiting","holding"} => t \in impacts
 Released ==
     /\ \A t \in T : (phase[t] # "new") ~> (phase[t] \in Terminal)
     /\ (overlay # 0 \/ hides # {}) ~> (overlay = 0 /\ hides = {})
+    /\ \A t \in T : (phase[t] \in Airborne) ~> (t \in impacts \/ (restarted /\ phase[t] = "done"))
+    /\ \A t \in T : (restarted /\ phase[t] \in Airborne) ~> (t \in impacts)
 ====================================================================

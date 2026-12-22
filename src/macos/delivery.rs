@@ -52,6 +52,18 @@ pub fn copy(text: &str) -> bool {
 }
 
 thread_local! { static QUEUE: RefCell<VecDeque<Option<(u64,String)>>> = const { RefCell::new(VecDeque::new()) }; }
+thread_local! {
+    static AFTER_POST: RefCell<VecDeque<Box<dyn FnOnce()>>> = const { RefCell::new(VecDeque::new()) };
+}
+
+// The destination can read the board after the final key event returns.
+pub(super) fn after_post(deliver: impl FnOnce() + 'static) {
+    if QUEUE.with_borrow(|q| matches!(q.front(), Some(None))) {
+        AFTER_POST.with_borrow_mut(|pending| pending.push_back(Box::new(deliver)));
+    } else {
+        deliver();
+    }
+}
 
 pub fn enqueue(id: u64, text: String) {
     let first = QUEUE.with_borrow_mut(|q| {
@@ -75,13 +87,22 @@ fn dispatch(id: u64, attempt: u8) {
     let authorized = trusted();
     if !core::post(authorized, authorized && copy(&text), !text.is_empty()) || !unsafe { paste() } {
         super::app::paste_failed(id);
+        advance();
     } else {
         trace("paste_post", id);
+        // Keep the claimed head in place so arrivals cannot bypass the paste interval.
+        later(0.012, advance);
     }
+}
+
+fn advance() {
     let next = QUEUE.with_borrow_mut(|q| {
         q.pop_front();
         Some(q.front()?.as_ref()?.0)
     });
+    while let Some(deliver) = AFTER_POST.with_borrow_mut(VecDeque::pop_front) {
+        deliver();
+    }
     if let Some(next) = next {
         later(0., move || dispatch(next, 0));
     }
@@ -98,13 +119,17 @@ unsafe fn paste() -> bool {
         (9, false, 1 << 20),
         (55, false, 0),
     ];
-    let events = keys.map(|(key, down, _)| CGEventCreateKeyboardEvent(source, key, down));
-    let ready = events.iter().all(|e| !e.is_null());
-    for (event, (_, _, flags)) in events.into_iter().zip(keys) {
-        if ready {
+    let events = keys.map(|(key, down, flags)| {
+        let event = CGEventCreateKeyboardEvent(source, key, down);
+        if !event.is_null() {
             CGEventSetFlags(event, flags);
+        }
+        event
+    });
+    let ready = events.iter().all(|e| !e.is_null());
+    for event in events {
+        if ready {
             CGEventPost(0, event);
-            std::thread::sleep(std::time::Duration::from_millis(3));
         }
         if !event.is_null() {
             CFRelease(event);

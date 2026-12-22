@@ -1,7 +1,9 @@
+use objc2::rc::Retained;
 use objc2_foundation::{
     ns_string, NSCharacterSet, NSMatchingOptions, NSMutableString, NSRange, NSRegularExpression,
     NSRegularExpressionOptions, NSString, NSUUID,
 };
+use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::fs;
 use std::io::{self, Write};
@@ -52,12 +54,45 @@ pub fn apply(text: &str) -> Result<String, String> {
     )
 }
 
+type Rule = (Retained<NSRegularExpression>, Retained<NSString>);
+
+#[derive(Default)]
+struct Vocabulary {
+    source: String,
+    rules: Vec<Rule>,
+}
+
 fn apply_file(path: &Path, text: &str) -> Result<String, String> {
     let raw = match fs::read_to_string(path) {
         Ok(raw) => raw,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(text.to_owned()),
         Err(e) => return Err(format!("vocabulary.txt: {e}")),
     };
+    thread_local! {
+        static CACHE: RefCell<Vocabulary> = RefCell::default();
+    }
+    CACHE.with_borrow_mut(|cache| {
+        if cache.source != raw {
+            let rules = compile(&raw)?;
+            *cache = Vocabulary { source: raw, rules };
+        }
+        if cache.rules.is_empty() {
+            return Ok(text.to_owned());
+        }
+        let out = NSMutableString::from_str(text);
+        for (regex, template) in &cache.rules {
+            regex.replaceMatchesInString_options_range_withTemplate(
+                &out,
+                NSMatchingOptions::empty(),
+                NSRange::new(0, out.length()),
+                template,
+            );
+        }
+        Ok(out.to_string())
+    })
+}
+
+fn compile(raw: &str) -> Result<Vec<Rule>, String> {
     let spaces = NSCharacterSet::whitespaceCharacterSet();
     let whitespace = |c: char| spaces.longCharacterIsMember(c as u32);
     let mut rules = Vec::new();
@@ -86,7 +121,7 @@ fn apply_file(path: &Path, text: &str) -> Result<String, String> {
         rules.push((Reverse(count), spoken, written));
     }
     rules.sort_by_key(|rule| rule.0);
-    let out = NSMutableString::from_str(text);
+    let mut compiled = Vec::with_capacity(rules.len());
     for (_, spoken, written) in rules {
         let pattern = NSMutableString::from_str(r"\b");
         pattern.appendString(&NSRegularExpression::escapedPatternForString(&spoken));
@@ -97,14 +132,9 @@ fn apply_file(path: &Path, text: &str) -> Result<String, String> {
         )
         .map_err(|e| format!("vocabulary.txt: {e}"))?;
         let template = NSRegularExpression::escapedTemplateForString(&NSString::from_str(written));
-        regex.replaceMatchesInString_options_range_withTemplate(
-            &out,
-            NSMatchingOptions::empty(),
-            NSRange::new(0, out.length()),
-            &template,
-        );
+        compiled.push((regex, template));
     }
-    Ok(out.to_string())
+    Ok(compiled)
 }
 
 #[cfg(test)]

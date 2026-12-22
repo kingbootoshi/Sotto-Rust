@@ -172,6 +172,7 @@ struct Wave {
     samples: [f32; BARS],
     oldest: usize,
     last: f32,
+    preview: Option<f32>,
 }
 
 impl Wave {
@@ -184,13 +185,41 @@ impl Wave {
         self.oldest = (self.oldest + 1) % BARS;
     }
 
+    fn update(&mut self, completed: impl Iterator<Item = f32>, preview: Option<f32>) {
+        let mut empty = preview.is_none();
+        for value in completed.take(BARS) {
+            self.push(Some(value));
+            empty = false;
+        }
+        if empty {
+            if let Some(value) = &mut self.preview {
+                *value *= 0.84;
+            } else {
+                self.push(None);
+            }
+        } else {
+            self.preview = preview.map(|v| v.clamp(0., 1.));
+        }
+    }
+
+    fn level(&self, i: usize) -> f32 {
+        let mut index = self.oldest + i;
+        if let Some(preview) = self.preview {
+            if i == BARS - 1 {
+                return preview;
+            }
+            index += 1;
+        }
+        self.samples[index % BARS]
+    }
+
     fn draw(&self, ctx: &C, left: f64) {
         let c = Some(ctx);
         C::save_g_state(c);
         C::set_line_width(c, 3.);
         C::set_line_cap(c, CGLineCap::Round);
         for i in 0..BARS {
-            let level = self.samples[(self.oldest + i) % BARS] as f64;
+            let level = self.level(i) as f64;
             let x = left + 1.5 + i as f64 * 6.;
             let half = ((level * WAVE_HEIGHT).max(3.5) - 3.) / 2.;
             C::move_to_point(c, x, -half);
@@ -409,7 +438,7 @@ impl Overlay {
         root.addSubview(&warning);
         root.addSubview(&message);
         panel.setContentView(Some(&root));
-        Self {
+        let overlay = Self {
             panel,
             glass,
             drawing,
@@ -428,7 +457,9 @@ impl Overlay {
             wave: RefCell::default(),
             levels: RefCell::default(),
             pump: RefCell::default(),
-        }
+        };
+        overlay.layout(Phase::Listening);
+        overlay
     }
 
     fn place(&self) {
@@ -440,15 +471,15 @@ impl Overlay {
             .map(|screen| screen.visibleFrame())
             .or_else(|| NSScreen::mainScreen(mtm).map(|screen| screen.visibleFrame()));
         if let Some(frame) = frame {
-            self.panel.setFrame_display(
-                rect(
-                    frame.origin.x + (frame.size.width - WIDTH) / 2.,
-                    frame.origin.y + 46.,
-                    WIDTH,
-                    HEIGHT,
-                ),
-                false,
+            let target = rect(
+                frame.origin.x + (frame.size.width - WIDTH) / 2.,
+                frame.origin.y + 46.,
+                WIDTH,
+                HEIGHT,
             );
+            if self.panel.frame() != target {
+                self.panel.setFrame_display(target, false);
+            }
         }
     }
 
@@ -545,6 +576,14 @@ impl Overlay {
         C::restore_g_state(c);
     }
 
+    fn start_pump(&self, hz: f64) {
+        if let Some(pump) = self.pump.take() {
+            pump.invalidate();
+        }
+        self.pump
+            .replace(Some(timer(hz, |_| OVERLAY.with(Overlay::tick))));
+    }
+
     fn tick(&self) {
         let time = now();
         if let Some(start) = self.fade_start.get() {
@@ -552,7 +591,12 @@ impl Overlay {
                 .setAlphaValue(1. - ease((time - start) / FADE, 0.42, 0.58));
         }
         if let Some(levels) = self.levels.borrow().as_ref() {
-            self.wave.borrow_mut().push(levels.pop());
+            if !levels.snapshot() {
+                return;
+            }
+            self.wave
+                .borrow_mut()
+                .update(std::iter::from_fn(|| levels.pop()), levels.preview());
         }
         if self.phase.get() == Phase::Transcribing && self.glass.alphaValue() > 0. {
             let opacity = 1. - spring(time - self.merge_start.get());
@@ -587,25 +631,28 @@ impl Overlay {
         self.levels.replace(levels);
         self.wave.replace(Wave::default());
         self.first_draw.set(true);
-        if !self.panel.isVisible() || self.phase.get() == Phase::Transcribing {
+        let visible = self.panel.isVisible();
+        let merging = self.phase.get() == Phase::Transcribing;
+        if !visible || merging {
             self.rim_start.set(now());
         }
-        if phase == Phase::Listening || previous.id != id || !self.panel.isVisible() {
+        if phase == Phase::Listening || previous.id != id || !visible {
             self.place();
         }
-        self.layout(phase);
+        if phase != Phase::Listening || self.phase.get() != Phase::Listening {
+            self.layout(phase);
+        }
         self.drawing.setNeedsDisplay(true);
         self.panel.setAlphaValue(1.);
-        if !self.panel.isVisible() {
+        if !visible {
             self.panel.orderFrontRegardless();
         }
         self.panel.displayIfNeeded();
         unsafe {
             let _: () = msg_send![class!(CATransaction), flush];
         }
-        if self.pump.borrow().is_none() {
-            self.pump
-                .replace(Some(timer(60., |_| OVERLAY.with(Overlay::tick))));
+        if merging || self.pump.borrow().is_none() {
+            self.start_pump(60.);
         }
         owner
     }
@@ -639,7 +686,16 @@ impl Overlay {
 }
 
 pub fn prepare() {
-    OVERLAY.with(|_| {});
+    STROKE.with(|_| {});
+    SHADOW.with(|_| {});
+    RIM_GLOW.with(|_| {});
+    ORB.with(|_| {});
+    ORB_GLOW.with(|_| {});
+    ARC_GLOW.with(|_| {});
+    OVERLAY.with(|overlay| {
+        overlay.place();
+        overlay.panel.displayIfNeeded();
+    });
 }
 
 pub fn listen(id: u64, levels: Arc<Levels>) {
@@ -658,7 +714,8 @@ pub fn merge(id: u64) {
         overlay.merge_start.set(now());
         overlay.first_orb.set(true);
         overlay.phase.set(Phase::Transcribing);
-        overlay.drawing.setNeedsDisplay(true);
+        overlay.start_pump(120.);
+        overlay.tick();
     });
 }
 
@@ -699,4 +756,47 @@ pub fn origin() -> NSPoint {
             frame.origin.y + frame.size.height / 2.,
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_replaces_only_the_transient_bar() {
+        let mut wave = Wave::default();
+        let batch = (1..=BARS).map(|i| i as f32 / 32.);
+        wave.update(batch, Some(0.25));
+        for i in 0..BARS - 1 {
+            assert_eq!(wave.level(i), (i + 2) as f32 / 32.);
+        }
+        assert_eq!(wave.level(BARS - 1), 0.25);
+        wave.update(std::iter::empty(), None);
+        assert_eq!(wave.level(BARS - 1), 0.25 * 0.84);
+        wave.update(std::iter::empty(), None);
+        assert_eq!(wave.level(BARS - 1), 0.25 * 0.84 * 0.84);
+        assert_eq!(wave.level(BARS - 2), BARS as f32 / 32.);
+
+        wave.update(std::iter::empty(), Some(0.75));
+        assert_eq!(wave.level(BARS - 1), 0.75);
+        wave.update(std::iter::empty(), None);
+        assert_eq!(wave.level(BARS - 1), 0.75 * 0.84);
+        wave.update(std::iter::once(1.), None);
+        assert_eq!(wave.level(BARS - 1), 1.);
+        for i in 0..BARS - 1 {
+            assert_eq!(wave.level(i), (i + 2) as f32 / 32.);
+        }
+    }
+
+    #[test]
+    fn only_empty_ticks_decay_once() {
+        let mut wave = Wave::default();
+        wave.update([0.25, 0.5, 1.].into_iter(), None);
+        assert_eq!(wave.level(BARS - 1), 1.);
+        wave.update(std::iter::empty(), None);
+        assert_eq!(wave.level(BARS - 2), 1.);
+        assert_eq!(wave.level(BARS - 1), 0.84);
+        wave.update(std::iter::empty(), None);
+        assert_eq!(wave.level(BARS - 1), 0.84 * 0.84);
+    }
 }

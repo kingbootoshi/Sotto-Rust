@@ -284,12 +284,12 @@ pub fn launch(
     );
     let deadline = shot.pull_us + shot.flight_us;
     let on_impact = RefCell::new(Some((id, impact)));
-    let state = Rc::new(Cell::new(None::<Frame>));
+    let state = Rc::new(Cell::new(shot.frame(0.)));
     let view = canvas(bounds.size, {
         let state = Rc::clone(&state);
         let first = Cell::new(true);
         move |ctx| {
-            let Some(frame) = state.get() else { return };
+            let frame = state.get();
             if first.replace(false) {
                 crate::trace("flight_first_draw", id);
             }
@@ -303,6 +303,8 @@ pub fn launch(
         }
     });
     window.setContentView(Some(&view));
+    view.setNeedsDisplay(true);
+    let first_display = Retained::clone(&window);
     window.orderFrontRegardless();
     let started = now();
     timer(120., move |tick| {
@@ -327,10 +329,11 @@ pub fn launch(
             }
             tick.invalidate();
         } else {
-            state.set(Some(shot.frame(elapsed)));
+            state.set(shot.frame(elapsed));
             view.setNeedsDisplay(true);
         }
     });
+    first_display.displayIfNeeded();
 }
 
 fn splash(id: u64, at: NSPoint) {
@@ -377,4 +380,45 @@ fn splash(id: u64, at: NSPoint) {
         animation.invalidate();
         window.orderOut(None);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn laser_starts_with_a_zero_length_beam_and_live_tip() {
+        let start = NSPoint::new(315., 110.);
+        for end in [start, NSPoint::new(110., 900.)] {
+            let shot = Shot::new(start, end, "laser");
+            let frame = shot.frame(0.);
+            let beam = frame.beam.unwrap();
+            assert_eq!(beam.from, start);
+            assert_eq!(beam.to, start);
+            assert!(beam.hot_tip);
+            assert_eq!((beam.alpha, beam.width), (1., 1.));
+            assert!(frame.orb.is_none());
+            assert_eq!(
+                (shot.pull_us, shot.flight_us, shot.fade_us),
+                (0, 78_000, 125_000)
+            );
+        }
+    }
+
+    #[test]
+    fn pullback_starts_at_the_origin_without_stretch_or_trail() {
+        let start = NSPoint::new(110., 250.);
+        for (style, radius, timing) in [
+            ("turboStreak", 21., (28_000, 102_000, 0)),
+            ("plasmaLance", 20., (15_000, 95_000, 120_000)),
+        ] {
+            let shot = Shot::new(start, NSPoint::new(760., 110.), style);
+            let frame = shot.frame(0.);
+            let orb = frame.orb.unwrap();
+            assert_eq!(orb.center, start);
+            assert_eq!((orb.radius, orb.stretch), (radius, 1.));
+            assert!(frame.beam.is_none());
+            assert_eq!((shot.pull_us, shot.flight_us, shot.fade_us), timing);
+        }
+    }
 }

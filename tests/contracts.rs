@@ -8,7 +8,8 @@ fn release_edges_and_permission() {
             assert_eq!(down.action, if authorized { Action::Begin } else { Action::Ask });
             let dup = step(down.next, Event::Down(true, true));
             assert_eq!(dup.action, Action::None);
-            let up = step(dup.next, Event::Up(ms * 1_000_000));
+            let pressed = u64::MAX - 500_000_000;
+            let up = step(dup.next, Event::Up(held_ns(pressed, pressed + ms * 1_000_000)));
             assert_eq!(up.action, if ms >= 450 && authorized { Action::Stop } else { Action::None });
             let mut next = up.next;
             if !authorized {
@@ -23,6 +24,31 @@ fn release_edges_and_permission() {
             }
             assert_eq!(next.phase, Phase::Idle);
             assert_eq!(step(next, Event::Permission(1, true)).action, Action::None);
+        }
+    }
+}
+
+#[test]
+fn reversed_timestamp_never_stops_a_recording() {
+    let down = step(initial(), Event::Down(true, true));
+    let up = step(down.next, Event::Up(held_ns(500_000_000, 1)));
+    assert_eq!(up.action, Action::None);
+    assert_eq!(up.next.phase, Phase::Recording);
+}
+
+#[test]
+fn newest_window_survives_a_stalled_consumer() {
+    for write in [1, 26, 27, 64, 65, 1024, u64::MAX] {
+        for read in [0, write / 2, write - 1, write] {
+            let first = read_index(read, write);
+            assert_eq!(write - first, (write - read).min(26));
+            let slots: Vec<_> = (first..write).map(slot).collect();
+            if read < write {
+                assert_eq!(slots.last(), Some(&slot(write - 1)));
+                for (i, index) in slots.iter().enumerate() {
+                    assert!(*index < 64 && !slots[..i].contains(index));
+                }
+            }
         }
     }
 }

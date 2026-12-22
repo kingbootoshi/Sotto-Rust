@@ -133,7 +133,12 @@ pub fn worker() -> mpsc::Sender<Job> {
                             if matches!(kind, Kind::Recovery | Kind::Retry) {
                                 entry.duration = words.duration;
                             }
-                            entry.text = Some(words.text.trim().to_owned());
+                            let trimmed = words.text.trim();
+                            entry.text = Some(if trimmed.len() == words.text.len() {
+                                words.text
+                            } else {
+                                trimmed.to_owned()
+                            });
                             entry.confidence = Some(words.confidence);
                             entry.processing_time = Some(words.processing);
                             entry.error = None;

@@ -21,7 +21,7 @@ use std::{
     collections::VecDeque,
     path::{Path, PathBuf},
     sync::mpsc::Sender,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 type Completion = Box<dyn FnOnce(Result<(), String>)>;
@@ -35,7 +35,7 @@ struct Pending {
 struct App {
     menu: Option<Menu>,
     state: State,
-    press: Instant,
+    press_ns: u64,
     recorder: Recorder,
     active: Option<Entry>,
     worker: Sender<Job>,
@@ -78,7 +78,7 @@ pub fn run(mode: Option<&str>) {
             .set(RefCell::new(App {
                 menu,
                 state: core::initial(),
-                press: Instant::now(),
+                press_ns: 0,
                 recorder: Recorder::new(),
                 active: None,
                 worker: recognition::worker(),
@@ -100,6 +100,7 @@ pub fn run(mode: Option<&str>) {
         if let Err(e) = vocabulary::ensure() {
             eprintln!("Vocabulary: {e}");
         }
+        history::warm_up();
         sound::warm_up();
         overlay::prepare();
         if std::env::var_os("SOTTO_TEST_HOME").is_none() {
@@ -129,19 +130,36 @@ pub fn settings_changed() {
     });
 }
 
-pub fn edge(down: bool) {
+fn key_event(
+    press_ns: &mut u64,
+    pressed: bool,
+    down: bool,
+    at_ns: u64,
+    on_down: impl FnOnce() -> Event,
+) -> Option<Event> {
+    if down == pressed {
+        return None;
+    }
+    Some(if down {
+        *press_ns = at_ns;
+        on_down()
+    } else {
+        Event::Up(core::held_ns(*press_ns, at_ns))
+    })
+}
+
+pub fn edge(down: bool, at_ns: u64) {
     with(|a| {
-        let event = if down {
-            a.press = Instant::now();
+        let event = key_event(&mut a.press_ns, a.state.pressed, down, at_ns, || {
             trace("key_down", a.state.id + u64::from(a.active.is_none()));
             Event::Down(
                 a.ready,
                 a.active.is_none() && a.ready && input::authorized(),
             )
-        } else {
-            Event::Up(a.press.elapsed().as_nanos() as u64)
-        };
-        a.handle(event);
+        });
+        if let Some(event) = event {
+            a.handle(event);
+        }
     });
 }
 pub fn permission(id: u64, granted: bool) {
@@ -225,20 +243,33 @@ impl App {
             }
         }
         let entry = self.active.take().unwrap();
+        let failed = interrupted || fault;
+        let decision = self.close(entry, duration, aim, failed);
         if let Some(m) = &self.menu {
             m.recording(false);
         }
-        let failed = interrupted || fault;
         if failed {
             overlay::error(
                 id,
                 "Recording stopped early. Check History before using the text.",
                 3.5,
             );
+        } else if decision == Disposition::Deliver {
+            sound::play("merge");
+            trace("merge", id);
+            overlay::merge(id);
+            sound::play("charge");
+        } else {
+            overlay::hide(id);
         }
-        self.close(entry, duration, aim, failed);
     }
-    fn close(&mut self, mut entry: Entry, duration: Duration, aim: Option<NSPoint>, failed: bool) {
+    fn close(
+        &mut self,
+        mut entry: Entry,
+        duration: Duration,
+        aim: Option<NSPoint>,
+        failed: bool,
+    ) -> Disposition {
         let id = self.state.id;
         let ns = duration.as_nanos() as u64;
         let bytes = if failed || ns < 250_000_000 {
@@ -247,23 +278,11 @@ impl App {
             None
         };
         let decision = core::finish(aim.is_none(), failed, ns, bytes);
-        if decision != Disposition::Deliver && !failed {
-            overlay::hide(id);
-        }
-        match decision {
-            Disposition::Discard => {
-                if let Err(e) = std::fs::remove_file(&entry.path) {
-                    eprintln!("Empty recording: {e}");
-                }
-                return;
+        if decision == Disposition::Discard {
+            if let Err(e) = std::fs::remove_file(&entry.path) {
+                eprintln!("Empty recording: {e}");
             }
-            Disposition::Deliver => {
-                sound::play("merge");
-                trace("merge", id);
-                overlay::merge(id);
-                sound::play("charge");
-            }
-            _ => (),
+            return decision;
         }
         if decision != Disposition::Salvage {
             entry.duration = duration.as_secs_f64();
@@ -276,6 +295,7 @@ impl App {
             if live { aim } else { None },
             None,
         );
+        decision
     }
     fn queue(
         &mut self,
@@ -472,7 +492,10 @@ pub fn response(result: Response) {
     }
     if let Some(aim) = p.aim {
         match words {
-            Ok(text) if !text.is_empty() => deliver(id, text, aim, owns),
+            Ok(text) if !text.is_empty() => delivery::after_post(move || {
+                let owns = with(|a| a.state.id == id);
+                deliver(id, text, aim, owns);
+            }),
             Ok(_) if owns => {
                 overlay::error(id, "Heard no words. The recording is kept in History.", 2.5)
             }
@@ -532,4 +555,24 @@ fn deliver(id: u64, text: String, aim: NSPoint, owns: bool) {
             delivery::enqueue(id, words.unwrap());
         }
     });
+}
+
+#[test]
+fn delayed_edges_use_the_first_down_time_across_the_hold_boundary() {
+    for (ms, expected) in [(449, Action::None), (450, Action::Stop), (451, Action::Stop)] {
+        let mut state = core::initial();
+        let mut press_ns = 0;
+        let mut edge = |down, at_ns| {
+            let event = key_event(&mut press_ns, state.pressed, down, at_ns, || {
+                Event::Down(true, true)
+            })?;
+            let transition = core::step(state, event);
+            state = transition.next;
+            Some(transition.action)
+        };
+        assert_eq!(edge(true, 1_000_000_000), Some(Action::Begin));
+        assert_eq!(edge(true, 1_400_000_000), None);
+        assert_eq!(edge(false, 1_000_000_000 + ms * 1_000_000), Some(expected));
+        assert_eq!(edge(false, 2_000_000_000), None);
+    }
 }
