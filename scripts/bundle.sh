@@ -1,27 +1,29 @@
 #!/bin/bash
-# Builds Sotto.app from the SwiftPM binary and installs it to /Applications.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
-swift build -c release
-
-APP=".build/Sotto.app"
-[ -e "$APP" ] && trash "$APP"
-mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp .build/release/Sotto "$APP/Contents/MacOS/Sotto"
-cp scripts/Info.plist "$APP/Contents/Info.plist"
-cp scripts/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
-
-# Stable identity keeps TCC grants (Microphone/Accessibility) across
-# rebuilds: macOS keys grants off the signature's designated requirement.
-# Falls back to ad-hoc (grants reset every install) if the cert is gone.
-if security find-identity -v -p codesigning | grep -q "Sotto Dev Signing"; then
-  codesign --force --deep -s "Sotto Dev Signing" "$APP"
-else
-  echo "WARNING: 'Sotto Dev Signing' identity missing - ad-hoc signing, grants will reset"
-  codesign --force --deep -s - "$APP"
-fi
-
-[ -e /Applications/Sotto.app ] && trash /Applications/Sotto.app
-cp -R "$APP" /Applications/Sotto.app
-echo "Installed /Applications/Sotto.app"
+export MACOSX_DEPLOYMENT_TARGET=15.0
+identity="Sotto Dev Signing"
+leaf=$(security find-identity -v -p codesigning | awk -v name="\"$identity\"" 'index($0,name) { print tolower($2) }')
+[[ "$leaf" =~ ^[a-f0-9]{40}$ ]] || { echo "Need one valid $identity certificate" >&2; exit 1; }
+requirement="identifier \"app.sotto.Sotto\" and certificate leaf = H\"$leaf\""
+swift build -c release --force-resolved-versions --product SottoASR
+cargo build --release --frozen --bin Sotto
+mkdir -p .build/rust
+stage=$(mktemp -d .build/rust/stage.XXXXXXXX)
+app="$stage/Sotto.app"
+contents="$app/Contents"
+mkdir -p "$contents"/{MacOS,Resources,Frameworks}
+cp target/release/Sotto "$contents/MacOS/"
+cp scripts/Info.plist "$contents/"
+cp scripts/AppIcon.icns "$contents/Resources/"
+cp -R .build/release/FluidAudio_FluidAudio.bundle "$contents/Resources/"
+cp .build/release/libSottoASR.dylib "$contents/Frameworks/"
+codesign -f -s "$leaf" "$contents/Frameworks/libSottoASR.dylib"
+codesign -f -s "$leaf" "$app"
+codesign --verify --strict --deep -R="$requirement" "$app"
+otool -L "$contents/MacOS/Sotto" | grep '@rpath/libSottoASR.dylib'
+[[ ! -e .build/rust/Sotto.app ]] || trash .build/rust/Sotto.app
+mv "$app" .build/rust/
+rmdir "$stage"
+echo "Built .build/rust/Sotto.app"

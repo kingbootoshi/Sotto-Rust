@@ -1,106 +1,141 @@
 # Sotto
 
-Menu-bar-only **local dictation** for macOS. Tap a hotkey, speak, tap again —
-your words streak across the screen and paste wherever your cursor is.
-Everything runs on your Mac: no cloud, no account, no audio leaves the device.
+Sotto runs local dictation from the Mac menu bar. Tap right Command to start.
+Tap again to stop, or hold for at least `450 ms` and release. Escape skips
+paste. Settings also offers Fn, right Option and right Control.
 
-```
-tap hotkey → WAV on disk → Parakeet TDT (Neural Engine) → orb charges → streak → ⌘V paste
-```
+The Rust app uses native macOS controls. A small Swift library connects it
+to [FluidAudio](https://github.com/FluidInference/FluidAudio) `0.15.6`.
+Parakeet v2 recognizes English. V3 supports multiple languages. Model setup
+can download files. Speech recognition runs on the Mac.
 
-## Why
+## Recording and delivery
 
-Local ASR on Apple Silicon is now faster and more accurate than most cloud
-dictation (~114× realtime measured on an M3 Max), so dictation can be private,
-instant, and *fun*. Sotto treats the whole loop as one cinematic: a glass pill
-with a live waveform while you speak, a felt-not-heard sound set, and a comet
-that slingshots your transcript to the cursor.
+Sotto needs Microphone access to record. Accessibility enables global
+shortcuts and automatic paste. Without paste access, Sotto copies the
+transcript and tells you to paste it yourself.
 
-## Features
+- Sotto writes audio under `~/Library/Application Support/Sotto/History/`.
+  Each day's folder holds WAV files and matching JSON records.
+- History supports search, playback, copy, retry and trash. Recovery looks
+  for unfinished recordings and skips files still in use. An interrupted
+  recording can only be recovered if enough readable audio reached disk.
+- Vocabulary opens `vocabulary.txt` in the Sotto support folder. Sotto
+  applies whole-word replacements after recognition, longest match first.
+- The microphone engine stays warm for `20 s`. A new recording can start
+  while a previous one is processing. Recognition runs one job at a time.
+- The ball aims at the pointer position at stop. Paste goes to the focused
+  app, not necessarily to that point. Instant Paste queues delivery before
+  launch. Otherwise, impact queues it. The receiving app decides when to
+  read the clipboard.
 
-- **Fully local**: [FluidAudio](https://github.com/FluidInference/FluidAudio)
-  Parakeet TDT 0.6B v2 (English) or v3 (25 languages), CoreML on the Neural
-  Engine. First run downloads the model (~1.2 GB), then it's offline forever.
-- **Tap to toggle, hold to push-to-talk**: hold Fn (default), or right ⌘ / ⌥ / ⌃.
-  Esc cancels. The transcript pastes into whatever app has focus.
-- **Never lose a word**: audio streams to disk *while* you speak
-  (`~/Library/Application Support/Sotto/History/yyyy-MM-dd/UUID.wav`); the
-  JSON transcript record is written atomically after. Crash mid-sentence?
-  The WAV survives, its header is repaired from real file length, and
-  **Recover Unfinished Recordings** transcribes it. Mic vanished, disk full,
-  engine died — every failure path saves first and says so; empty results are
-  never pasted, and the transcript hits the clipboard before any animation
-  runs.
-- **The comet**: on stop, the pill contracts into a glowing orb, charges while
-  the Neural Engine works, then slingshots — 110 ms pull-back, 260 ms
-  streak — to where your mouse was **the instant you tapped stop** (ballistic;
-  it never chases your cursor).
-- **Felt, not heard**: a synthesized sound set tuned to F/C anchor tones
-  through a 2 kHz low-pass ceiling — wood-bar ack, felt-piano merge, sub-swell
-  charge, noise-splash arrive. Five packs, switchable in Settings. All
-  synthesized offline at launch; no audio assets.
-- **Menu-bar only**: no Dock icon, no windows. A waveform status item, a
-  History folder, Settings, and nothing else.
+| Style | Pull back | Flight | Fade |
+|---|---:|---:|---:|
+| Laser | none | 78 ms | 125 ms |
+| Turbo Streak | 28 ms | 102 ms | none |
+| Plasma Lance | 15 ms | 95 ms | 120 ms |
 
-## Build and install
+These are intended durations, not measured display times. The waveform
+requests `60 Hz` updates. Flights request `120 Hz` and use elapsed time.
 
-```bash
-./scripts/bundle.sh    # swift build -c release → /Applications/Sotto.app
-```
+## Build and entry points
 
-Requires macOS 15+ and Apple Silicon (the ASR models are CoreML/ANE).
-Permissions: **Microphone** (recording) and **Accessibility** (global hotkey +
-synthesized ⌘V). The bundle script signs with a `Sotto Dev Signing` identity
-if one exists in your keychain (stable signature = permission grants survive
-rebuilds) and falls back to ad-hoc signing otherwise.
+The release targets Apple Silicon and macOS `15+`. The build uses Xcode,
+Swift `6.3`, Rust `1.100.0`, the locked Swift packages and a populated
+Cargo cache for frozen builds. `scripts/bundle.sh` requires exactly one
+valid `Sotto Dev Signing` identity. It signs the bundled library, then
+the app, and checks the signature and library path. Its output is
+`.build/rust/Sotto.app`. It does not install or replace an app in `/Applications`.
 
-## Self-check
+The executable is `Contents/MacOS/Sotto`. With no arguments it runs the
+menu bar app. `transcribe <file>` prints the transcript to standard output,
+reports timing and confidence on standard error and exits `1` on failure.
+`designpreview` and `historypreview` open native previews.
 
-The app binary doubles as a headless transcriber — runnable proof of the exact
-engine path the app uses:
+## Port map and checks
 
-```bash
-swift build
-./.build/debug/Sotto transcribe path/to/audio.wav
-# prints transcript to stdout, confidence/timing to stderr
-```
+Rust paths below are relative to `src/`. The Swift column names the
+original app files, not runtime dependencies.
 
-## Design workbenches
+| Swift source | Rust owner | Evidence |
+|---|---|---|
+| `main.swift` | `main.rs` | Signed CLI, bad files, both preview modes |
+| `AppDelegate.swift` | `macos/app.rs`, `macos/menu.rs` | Menu, ready status, model switch, quit |
+| `DictationController.swift` | `core/mod.rs`, `macos/app.rs` | State proof, permission orders, cancellation, overlapping takes |
+| `Recorder.swift` | `macos/recorder.rs` | Sample comparison, overflow and drain tests |
+| `HotkeyMonitor.swift` | `macos/input.rs`, `macos/delivery.rs` | Repeated edges, held modifiers, private text receiver |
+| `Preferences.swift` | `prefs.rs` | Isolated preferences and native controls |
+| `TranscriptionEngine.swift` | `recognition.rs`, `Sources/SottoASR/Bridge.swift` at repo root | Real audio through both models, failure then success |
+| `HistoryStore.swift` | `history.rs` | Two-way metadata reads, repair, damaged JSON and file claims |
+| `Vocabulary.swift` | `vocabulary.rs` | Live reload and literal replacement tests |
+| `HistoryWindow.swift` | `macos/history_window.rs` | Search and copy on a Swift record |
+| `SettingsView.swift` | `macos/settings.rs` | Hotkey, launch, sound and model controls |
+| `DesignPreview.swift` | `macos/preview.rs` | Native preview captures |
+| `Overlay.swift` | `macos/overlay.rs` | Waveform, merge frames and stale hide test |
+| `CometFlight.swift` | `macos/flight.rs` | Recorded flights, overlaps and impact checks |
+| `SoundPlayer.swift` | `macos/sound.rs` | Six packs, repeatable mono samples and silent tails |
 
-Every piece of motion and sound was chosen by feel from HTML workbenches in
-`scripts/` — open them in a browser, click around, tweak sliders:
+## What the proof covers
 
-| Workbench | Picks |
-|---|---|
-| `launch-variants.html` | 5 slingshot launches (Streak shipped) |
-| `thud-library.html` | 43 note-aware synth recipes, cue assignment, copy-as-Swift export |
-| `sfx-packs.html` | the 5 shipped sound packs |
-| `ux-variants.html` | the full dictation cinematic (Comet shipped) |
-| `rim-variants*.html` | overlay ring animations (twin Tron snakes shipped) |
+`scripts/verify.sh` uses [PDD Kit `0.0.2`](https://github.com/githubnext/pdd-kit/releases/tag/0.0.2).
+It needs `PDD` set to the kit's `bin/pdd-kit.mjs`, Node, Java, TLC,
+Verus `0.2026.11.29.f823b28` and the macOS `trash` command.
 
-The loop: prototype in HTML, feel it, certify it, port 1:1 to Swift.
+`proof/Sotto.tla` models two takes, one shared clipboard, delayed work,
+one restart and bounded retries. TLC explored `9,835` distinct states.
+Eventual release assumes progress from callbacks, recording and timers.
+Removing each of four guards produced a counterexample: wrong text,
+wrong dispatch, stale hide or unsafe retry.
 
-## Layout
+Verus checks the production Rust decisions in `core/mod.rs`. These include
+state changes, audio retention, claims, overlay ownership, single impact,
+paste eligibility, level buffer indexing and WAV chunk bounds. The gate
+also checks that duplicate claims, duplicate impacts and stale hides fail.
 
-| File | Owns |
-|---|---|
-| `main.swift` | app entry + `transcribe` CLI self-check |
-| `DictationController.swift` | state machine: idle → arming → recording → transcribing |
-| `TranscriptionEngine.swift` | FluidAudio AsrManager wrapper |
-| `Recorder.swift` | AVAudioEngine → WAV + RMS levels, write-failure watchdog |
-| `HistoryStore.swift` | dated WAV+JSON history, WAV header repair, unfinished scan |
-| `HotkeyMonitor.swift` | global flagsChanged hold detection, Esc; `Paster` (⌘V) |
-| `CometFlight.swift` | the streak flight + splash ring |
-| `SoundPlayer.swift` | offline synth: packs, cues, 2 kHz ceiling |
-| `Overlay.swift` | glass overlay panel + SwiftUI views |
-| `AppDelegate.swift` | status item, menu, engine prewarm |
-| `SettingsView.swift` | hotkey/model/sound pickers, launch at login |
+This is not a proof of the whole executable. The model does not prove that
+every framework callback matches a modeled event. Native controls, audio
+devices, disk I/O, the Swift bridge, model output, rendering, scheduling
+and the receiving app still need tests on the Mac.
 
-## Roadmap
+## Release measurements
 
-- Custom vocabulary (names, jargon) via FluidAudio CTC vocabulary boosting
-- Fine-tuned personal Parakeet via NeMo → CoreML conversion
-- Intro/exit animations for the pill
+These are separate runs on one Mac. Times are median / 95th percentile
+in milliseconds. Each build took the same 1.70 s audio clip 40 times,
+20 with a new input source and 20 with a reused source. Both kept all
+27,122 samples and produced the same words every time.
+
+| Stage | Swift | Rust |
+| --- | ---: | ---: |
+| Scripted press to first injected sample | 9.12 / 13.17 | 6.02 / 8.63 |
+| Scripted press to first WAV write | 9.29 / 13.43 | 7.01 / 13.54 |
+| Stop to recognition start | 4.95 / 6.80 | 0.93 / 4.14 |
+| Recognition plus vocabulary | 122.41 / 138.77 | 132.32 / 147.24 |
+| Release to private text view | 134.92 / 148.60 | 138.61 / 153.43 |
+
+The test used Parakeet v2, Laser, instant paste and muted cues.
+It did not time hardware input, microphone startup or another app's paste.
+Rust started recognition sooner but did not deliver text sooner overall.
+
+Separate screen recordings covered 20 launches per style and 20 pairs.
+They used a fixed 100 ms wait after the listening panel began to shrink.
+These are not speech recognition times.
+
+| Start of shrink to first visible moving head | Swift | Rust |
+| --- | ---: | ---: |
+| Laser | 167.8 / 175.2 | 132.9 / 137.0 |
+| Turbo Streak | 167.7 / 176.4 | 132.5 / 136.7 |
+| Plasma Lance | 167.2 / 237.7 | 132.7 / 137.9 |
+| Overlap, first | 170.1 / 241.9 | 129.9 / 137.8 |
+| Overlap, second | 237.8 / 275.2 | 158.0 / 169.4 |
+
+Only 13 of 20 second Swift heads were visible to the detector.
+It found all other heads. Both builds delivered one impact per launch.
+For solo flights, the median gap between visible position changes fell
+from 33.3 to 8.3 ms. Capture gaps were 8.3 / 16.7 ms for both builds.
+Screen capture cannot count physical display refreshes.
+
+Local evidence lives under `.build/evidence/`: `journey-comparison.json`,
+`final-motion/` (MP4, frame times and trial results), and the proof logs.
 
 ## License
 
