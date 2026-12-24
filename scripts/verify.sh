@@ -44,10 +44,10 @@ cargo verus verify --frozen -p sotto --lib --tests 2>&1 | tee "$logs/core.log"
 # PDD walks every Rust file, including ignored copies in local benchmark folders.
 cp -R Cargo.toml Cargo.lock src tests macos "$mutant/"
 (cd "$mutant" && node "$PDD" tool verus trust --crate .) 2>&1 | tee "$logs/trust.log"
-for rule in step held_ns finish claim owns_overlay impact enqueue post read_index slot next_chunk; do
+for rule in step held_ns finish rescue_take may_copy claim owns_overlay impact enqueue post read_index slot next_chunk; do
     grep -Eq "^src/core/mod.rs:[0-9]+ Exec sotto::core::$rule$" "$logs/trust.log"
 done
-for example in second_impact second_claim stale_hide false_hold stale_batch; do
+for example in second_impact second_claim stale_hide false_hold stale_batch canceled_copy stale_copy changed_copy; do
     grep -Eq "^refuted +$example " "$logs/trust.log"
 done
 grep -q '^trust account: justified' "$logs/trust.log"

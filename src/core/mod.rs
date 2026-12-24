@@ -116,6 +116,18 @@ pub fn finish(cancel: bool, failed: bool, ns: u64, bytes: Option<u64>) -> (r: Di
     } else { Disposition::Salvage }
 }
 
+pub fn rescue_take(decision: Disposition, failed: bool, cancel: bool) -> (r: bool)
+    ensures r <==> (decision == Disposition::Salvage && failed && !cancel),
+{
+    matches!(decision, Disposition::Salvage) && failed && !cancel
+}
+
+pub fn may_copy(owner: u64, current: u64, start: i64, now: i64, nonempty: bool) -> (r: bool)
+    ensures r <==> (owner == current && start >= 0 && start == now && nonempty),
+{
+    owner == current && start >= 0 && start == now && nonempty
+}
+
 pub fn claim<T>(slot: &mut Option<(u64, T)>, callback: u64) -> (r: Option<T>)
     ensures
         (r is Some) <==> (match *old(slot) {
@@ -223,6 +235,37 @@ mod spots {
         runtime_assert(start == 40);
         let last = slot(start + 25);
         runtime_assert(last == 1);
+    }
+    /// pdd_spot: an interrupted take with usable audio can copy but never deliver.
+    #[test]
+    fn interrupted_copy() {
+        let d = finish(false, true, 90000000000, Some(8192));
+        runtime_assert(matches!(d, Disposition::Salvage));
+        let rescue = rescue_take(d, true, false);
+        let copy = may_copy(4, 4, 0, 0, true);
+        runtime_assert(rescue && copy);
+    }
+    /// pdd_refute: cancellation forbids rescue even on a write error.
+    #[cfg(pdd_refute = "canceled_copy")]
+    #[test]
+    fn canceled_copy() {
+        let d = finish(true, true, 90000000000, Some(8192));
+        let copy = rescue_take(d, true, true);
+        runtime_assert(copy);
+    }
+    /// pdd_refute: a newer recording owns the clipboard decision.
+    #[cfg(pdd_refute = "stale_copy")]
+    #[test]
+    fn stale_copy() {
+        let copy = may_copy(4, 5, 0, 0, true);
+        runtime_assert(copy);
+    }
+    /// pdd_refute: recovery must not replace a newer clipboard item.
+    #[cfg(pdd_refute = "changed_copy")]
+    #[test]
+    fn changed_copy() {
+        let copy = may_copy(4, 4, 2, 3, true);
+        runtime_assert(copy);
     }
     /// pdd_refute: a late handler cannot turn a 449 ms native interval into a hold.
     #[cfg(pdd_refute = "false_hold")]

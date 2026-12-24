@@ -35,18 +35,52 @@ pub fn prompt() {
     }
 }
 
+fn pasteboard() -> *mut AnyObject {
+    unsafe {
+        if std::env::var_os("SOTTO_TEST_HOME").is_some() {
+            msg_send![class!(NSPasteboard), pasteboardWithName: &*NSString::from_str("app.sotto.isolatedQA")]
+        } else {
+            msg_send![class!(NSPasteboard), generalPasteboard]
+        }
+    }
+}
+
+pub(super) fn clipboard_version() -> i64 {
+    version(pasteboard())
+}
+
+fn version(board: *mut AnyObject) -> i64 {
+    if board.is_null() {
+        return -1;
+    }
+    let version: isize = unsafe { msg_send![board, changeCount] };
+    version as i64
+}
+
 pub fn copy(text: &str) -> bool {
+    write_text(text, |_| true)
+}
+
+pub(super) fn copy_recovered(text: &str, id: u64, current: u64, start: i64) -> bool {
+    write_text(text, |board| {
+        core::may_copy(id, current, start, version(board), !text.is_empty())
+    })
+}
+
+fn write_text(text: &str, allowed: impl FnOnce(*mut AnyObject) -> bool) -> bool {
     if text.is_empty() {
         return false;
     }
     unsafe {
-        let board: *mut AnyObject = if std::env::var_os("SOTTO_TEST_HOME").is_some() {
-            msg_send![class!(NSPasteboard), pasteboardWithName: &*NSString::from_str("app.sotto.isolatedQA")]
-        } else {
-            msg_send![class!(NSPasteboard), generalPasteboard]
-        };
+        let board = pasteboard();
+        let value = NSString::from_str(text);
+        let ty = NSString::from_str("public.utf8-plain-text");
+        // AppKit has no atomic conditional write. Check the same board last.
+        if board.is_null() || !allowed(board) {
+            return false;
+        }
         let _: isize = msg_send![board, clearContents];
-        let ok: Bool = msg_send![board, setString: &*NSString::from_str(text), forType: &*NSString::from_str("public.utf8-plain-text")];
+        let ok: Bool = msg_send![board, setString: &*value, forType: &*ty];
         ok.as_bool()
     }
 }

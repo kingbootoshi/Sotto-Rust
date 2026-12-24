@@ -80,6 +80,7 @@ pub fn cli(path: &Path, model: i32) -> Result<Words, String> {
 #[derive(Clone, Copy, PartialEq)]
 pub enum Kind {
     Live,
+    Interrupted,
     History,
     Recovery,
     Retry,
@@ -91,7 +92,7 @@ pub enum Job {
 pub enum Response {
     Loaded(i32, Result<(), String>),
     Saved(u64, Result<String, String>),
-    SaveFailed(u64, String),
+    SaveFailed(u64, Option<String>),
 }
 
 pub fn worker() -> mpsc::Sender<Job> {
@@ -130,7 +131,7 @@ pub fn worker() -> mpsc::Sender<Job> {
                     };
                     match result {
                         Ok(words) => {
-                            if matches!(kind, Kind::Recovery | Kind::Retry) {
+                            if matches!(kind, Kind::Interrupted | Kind::Recovery | Kind::Retry) {
                                 entry.duration = words.duration;
                             }
                             let trimmed = words.text.trim();
@@ -154,8 +155,8 @@ pub fn worker() -> mpsc::Sender<Job> {
                         }
                     }
                     entry.unfinished = false;
-                    if let Err(e) = history::save(&entry) {
-                        return Response::SaveFailed(id, e);
+                    if history::save(&entry).is_err() {
+                        return Response::SaveFailed(id, entry.text);
                     }
                     trace("commit", id);
                     Response::Saved(
