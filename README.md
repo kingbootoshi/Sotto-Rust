@@ -46,9 +46,10 @@ transcript and tells you to paste it yourself.
 | Plasma Lance | 15 ms | 95 ms | 120 ms |
 
 These are intended durations, not measured display times. Listening
-requests `60 Hz` updates. Each tick reads the latest 26 complete windows
-and previews any partial window without adding it to history. The merge
-and flight request `120 Hz` updates and use elapsed time.
+requests `60 Hz` updates. Settled bars move one slot per tick. Each audio
+batch fills the newest open slots, with a partial level at the tip when
+available. The tip holds between expected batches, then fades if input
+stops. The merge and flight request `120 Hz` updates and use elapsed time.
 
 ## Build and entry points
 
@@ -106,9 +107,10 @@ Each of ten guard removals must produce its own counterexample.
 
 Verus checks the production decisions in `src/core/mod.rs`. These include
 tap and hold timing, audio retention, claims, overlay ownership, impact,
-paste eligibility, recovery copy rules, latest-window selection, ring slots
-and WAV bounds. The gate rejects eight false claims, including recovery
-after cancellation, a newer recording or a clipboard change.
+paste eligibility, recovery copy rules, latest-window selection, ring slots,
+waveform placement bounds and WAV bounds. The gate rejects nine false
+claims, including overwriting settled bars and copying after cancellation,
+a newer recording or a clipboard change.
 PDD also checks the trust account, including compiler-derived equality.
 
 This is not a proof of the whole executable. The model does not prove that

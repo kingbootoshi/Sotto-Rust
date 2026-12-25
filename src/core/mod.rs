@@ -176,6 +176,19 @@ pub fn read_index(read: u64, write: u64) -> (r: u64)
         write <= read + 26 ==> r == read,
 { if write > read && write - read > 26 { write - 26 } else { read } }
 
+pub fn wave_start(available: usize, completed: usize, preview: bool) -> (start: usize)
+    requires 1 <= available <= 26, completed <= 26,
+    ensures
+        26 - available <= start <= 26,
+        26 - start == if completed + (preview as int) <= available {
+            completed + (preview as int)
+        } else { available as int },
+        completed > 0 || preview ==> start < 26 && start + (26 - start - 1) == 25,
+{
+    let count = completed + (preview as usize);
+    26 - if count < available { count } else { available }
+}
+
 pub fn slot(index: u64) -> (r: usize)
     ensures r < 64, r == index % 64,
 { (index % 64) as usize }
@@ -236,6 +249,12 @@ mod spots {
         let last = slot(start + 25);
         runtime_assert(last == 1);
     }
+    /// pdd_spot: six complete levels and a preview end at the live tip.
+    #[test]
+    fn wave_burst() {
+        let start = wave_start(7, 6, true);
+        runtime_assert(start == 19 && start + 6 == 25);
+    }
     /// pdd_spot: an interrupted take with usable audio can copy but never deliver.
     #[test]
     fn interrupted_copy() {
@@ -282,6 +301,13 @@ mod spots {
     fn stale_batch() {
         let start = read_index(5, 66);
         runtime_assert(start + 25 < 65);
+    }
+    /// pdd_refute: a burst cannot overwrite an already settled bar.
+    #[cfg(pdd_refute = "wave_overwrite")]
+    #[test]
+    fn wave_overwrite() {
+        let start = wave_start(5, 6, true);
+        runtime_assert(start < 21);
     }
     /// pdd_refute: a repeated callback cannot obtain a second payload.
     #[cfg(pdd_refute = "second_claim")]
