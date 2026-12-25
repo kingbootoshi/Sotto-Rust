@@ -167,50 +167,71 @@ thread_local! {
     static ORB_GLOW: Retained<CGColor> = CGColor::new_srgb(1., 0.62, 0.11, 0.25).into();
 }
 
-#[derive(Default)]
 struct Wave {
     samples: [f32; BARS],
     oldest: usize,
-    last: f32,
-    preview: Option<f32>,
+    unsettled: usize,
+    hold: usize,
+}
+
+impl Default for Wave {
+    fn default() -> Self {
+        Self {
+            samples: [0.; BARS],
+            oldest: 0,
+            unsettled: BARS,
+            hold: 0,
+        }
+    }
 }
 
 impl Wave {
-    fn push(&mut self, value: Option<f32>) {
-        self.last = match value {
-            Some(v) => v.clamp(0., 1.),
-            None => self.last * 0.84,
-        };
-        self.samples[self.oldest] = self.last;
-        self.oldest = (self.oldest + 1) % BARS;
-    }
-
     fn update(&mut self, completed: impl Iterator<Item = f32>, preview: Option<f32>) {
-        let mut empty = preview.is_none();
+        let tip = self.level(BARS - 1);
+        let next = self.oldest;
+        self.oldest = (next + 1) % BARS;
+        self.unsettled = (self.unsettled + 1).min(BARS);
+
+        let mut batch = [0.; BARS];
+        let mut count = 0;
         for value in completed.take(BARS) {
-            self.push(Some(value));
-            empty = false;
+            batch[count] = value;
+            count += 1;
         }
-        if empty {
-            if let Some(value) = &mut self.preview {
-                *value *= 0.84;
+        if count == 0 && preview.is_none() {
+            self.samples[next] = if self.hold > 0 {
+                self.hold -= 1;
+                tip
             } else {
-                self.push(None);
+                tip * 0.84
+            };
+            return;
+        }
+
+        // Backfill only the provisional tail. Settled bars move with the display clock.
+        self.hold = count.clamp(1, 24);
+        let start = sotto::core::wave_start(self.unsettled, count, preview.is_some());
+        let end = BARS - usize::from(preview.is_some());
+        if count > 0 {
+            let skip = count - (end - start);
+            // A late tick can squeeze a short attack out of the visible suffix.
+            if skip > 0 && start < BARS - 1 {
+                let peak = batch[..skip].iter().copied().fold(0., f32::max);
+                let penultimate = count + usize::from(preview.is_some()) - 2;
+                batch[penultimate] = batch[penultimate].max(peak);
             }
-        } else {
-            self.preview = preview.map(|v| v.clamp(0., 1.));
+            for (i, value) in (start..end).zip(&batch[skip..count]) {
+                self.samples[(self.oldest + i) % BARS] = value.clamp(0., 1.);
+            }
+            self.unsettled = usize::from(preview.is_some());
+        }
+        if let Some(value) = preview {
+            self.samples[next] = value.clamp(0., 1.);
         }
     }
 
     fn level(&self, i: usize) -> f32 {
-        let mut index = self.oldest + i;
-        if let Some(preview) = self.preview {
-            if i == BARS - 1 {
-                return preview;
-            }
-            index += 1;
-        }
-        self.samples[index % BARS]
+        self.samples[(self.oldest + i) % BARS]
     }
 
     fn draw(&self, ctx: &C, left: f64) {
@@ -591,12 +612,12 @@ impl Overlay {
                 .setAlphaValue(1. - ease((time - start) / FADE, 0.42, 0.58));
         }
         if let Some(levels) = self.levels.borrow().as_ref() {
-            if !levels.snapshot() {
-                return;
+            let mut wave = self.wave.borrow_mut();
+            if levels.snapshot() {
+                wave.update(std::iter::from_fn(|| levels.pop()), levels.preview());
+            } else {
+                wave.update(std::iter::empty(), None);
             }
-            self.wave
-                .borrow_mut()
-                .update(std::iter::from_fn(|| levels.pop()), levels.preview());
         }
         if self.phase.get() == Phase::Transcribing && self.glass.alphaValue() > 0. {
             let opacity = 1. - spring(time - self.merge_start.get());
@@ -763,40 +784,80 @@ mod tests {
     use super::*;
 
     #[test]
-    fn preview_replaces_only_the_transient_bar() {
-        let mut wave = Wave::default();
-        let batch = (1..=BARS).map(|i| i as f32 / 32.);
-        wave.update(batch, Some(0.25));
-        for i in 0..BARS - 1 {
-            assert_eq!(wave.level(i), (i + 2) as f32 / 32.);
-        }
-        assert_eq!(wave.level(BARS - 1), 0.25);
-        wave.update(std::iter::empty(), None);
-        assert_eq!(wave.level(BARS - 1), 0.25 * 0.84);
-        wave.update(std::iter::empty(), None);
-        assert_eq!(wave.level(BARS - 1), 0.25 * 0.84 * 0.84);
-        assert_eq!(wave.level(BARS - 2), BARS as f32 / 32.);
-
-        wave.update(std::iter::empty(), Some(0.75));
-        assert_eq!(wave.level(BARS - 1), 0.75);
-        wave.update(std::iter::empty(), None);
-        assert_eq!(wave.level(BARS - 1), 0.75 * 0.84);
-        wave.update(std::iter::once(1.), None);
-        assert_eq!(wave.level(BARS - 1), 1.);
-        for i in 0..BARS - 1 {
-            assert_eq!(wave.level(i), (i + 2) as f32 / 32.);
+    fn settled_bars_move_one_slot_per_tick_across_bursts_and_wrap() {
+        for preview in [None, Some(0.75)] {
+            let mut wave = Wave::default();
+            wave.update((1..=BARS).map(|i| i as f32 / 32.), preview);
+            let offset = usize::from(preview.is_some());
+            assert_eq!(wave.level(24), (25 + offset) as f32 / 32.);
+            assert_eq!(wave.level(25), preview.unwrap_or(26. / 32.));
+            for tick in 1..=36 {
+                let before: [f32; BARS] = std::array::from_fn(|i| wave.level(i));
+                if tick % 6 == 0 {
+                    wave.update((1..=6).map(|i| i as f32 / 8.), preview);
+                    for i in 0..6 {
+                        assert_eq!(wave.level(20 - offset + i), (i + 1) as f32 / 8.);
+                    }
+                } else {
+                    wave.update(std::iter::empty(), None);
+                }
+                for i in 0..BARS - offset - (tick - 1) % 6 - 1 {
+                    assert_eq!(wave.level(i), before[i + 1], "tick {tick}, bar {i}");
+                }
+            }
         }
     }
 
     #[test]
-    fn only_empty_ticks_decay_once() {
+    fn missed_tick_keeps_a_short_leading_pulse_without_delaying_silence() {
+        for preview in [None, Some(0.)] {
+            let mut wave = Wave::default();
+            wave.update([0.; 6].into_iter(), preview);
+            for _ in 0..4 {
+                wave.update(std::iter::empty(), None);
+            }
+            wave.update([0.7, 0., 1., 0., 0., 0.].into_iter(), preview);
+            assert_eq!(wave.level(24), 0.7);
+            assert_eq!(wave.level(25), 0.);
+        }
+    }
+
+    #[test]
+    fn early_burst_replaces_only_unsettled_bars_and_silence_is_immediate() {
         let mut wave = Wave::default();
-        wave.update([0.25, 0.5, 1.].into_iter(), None);
-        assert_eq!(wave.level(BARS - 1), 1.);
+        wave.update([0.2, 0.4].into_iter(), Some(0.6));
         wave.update(std::iter::empty(), None);
-        assert_eq!(wave.level(BARS - 2), 1.);
-        assert_eq!(wave.level(BARS - 1), 0.84);
+        wave.update([0.1, 0.3, 0.5, 0.7, 0.9, 1.2].into_iter(), Some(0.));
+        assert_eq!(
+            [21, 22, 23, 24, 25].map(|i| wave.level(i)),
+            [0.2, 0.4, 0.9, 1., 0.]
+        );
+        wave.update(std::iter::empty(), Some(0.8));
+        assert_eq!(wave.level(25), 0.8);
+        wave.update([0., 0., 0.].into_iter(), None);
+        assert_eq!(wave.level(22), 1.);
+        assert_eq!([23, 24, 25].map(|i| wave.level(i)), [0.; 3]);
+        wave.update([1.].into_iter(), Some(0.5));
+        assert_eq!(wave.level(24), 0.);
+        assert_eq!(wave.level(25), 0.5);
+    }
+
+    #[test]
+    fn steady_signal_holds_between_callbacks_then_fades_until_fresh_input() {
+        let mut wave = Wave::default();
+        wave.update([0.5; 6].into_iter(), None);
+        for _ in 0..6 {
+            wave.update(std::iter::empty(), None);
+            assert_eq!(wave.level(25), 0.5);
+        }
         wave.update(std::iter::empty(), None);
-        assert_eq!(wave.level(BARS - 1), 0.84 * 0.84);
+        assert_eq!(wave.level(25), 0.5 * 0.84);
+        wave.update([0.; 6].into_iter(), None);
+        assert_eq!(wave.level(25), 0.);
+        wave = Wave::default();
+        wave.update(std::iter::empty(), None);
+        assert!((0..BARS).all(|i| wave.level(i) == 0.));
+        wave.update(std::iter::empty(), Some(1.));
+        assert_eq!(wave.level(25), 1.);
     }
 }
