@@ -14,6 +14,7 @@ use std::fs::{self, File};
 use std::io;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 #[derive(Debug)]
 pub struct Entry {
@@ -97,7 +98,11 @@ pub(crate) fn support_directory() -> Result<PathBuf, String> {
     if let Some(root) = std::env::var_os("SOTTO_TEST_HOME") {
         return std::path::absolute(root).map_err(|e| format!("SOTTO_TEST_HOME: {e}"));
     }
-    NSFileManager::defaultManager()
+    static SUPPORT: OnceLock<PathBuf> = OnceLock::new();
+    if let Some(root) = SUPPORT.get() {
+        return Ok(root.clone());
+    }
+    let root = NSFileManager::defaultManager()
         .URLsForDirectory_inDomains(
             NSSearchPathDirectory::ApplicationSupportDirectory,
             NSSearchPathDomainMask::UserDomainMask,
@@ -105,7 +110,8 @@ pub(crate) fn support_directory() -> Result<PathBuf, String> {
         .firstObject()
         .and_then(|url| url.to_file_path())
         .map(|path| path.join("Sotto"))
-        .ok_or_else(|| "Application Support is unavailable".to_owned())
+        .ok_or_else(|| "Application Support is unavailable".to_owned())?;
+    Ok(SUPPORT.get_or_init(|| root).clone())
 }
 
 pub fn directory() -> Result<PathBuf, String> {
@@ -122,6 +128,10 @@ thread_local! {
         format
     };
     static ISO: Retained<NSISO8601DateFormatter> = NSISO8601DateFormatter::new();
+}
+
+pub(crate) fn warm_up() {
+    let _ = DAY.with(|format| format.stringFromDate(&NSDate::date()));
 }
 
 pub fn new_recording() -> Result<Entry, String> {
@@ -581,6 +591,18 @@ mod tests {
             assert!(error.to_string().contains("outside file"));
             assert_eq!(fs::read(&path).unwrap(), damaged);
         }
+    }
+
+    #[test]
+    fn each_take_rechecks_the_day_directory_before_recording() {
+        let root = Scratch::new();
+        warm_up();
+        let first = recording_in(&root.0).unwrap();
+        fs::remove_dir(first.path.parent().unwrap()).unwrap();
+        let next = recording_in(&root.0).unwrap();
+        assert!(next.path.parent().unwrap().is_dir());
+        assert_ne!(first.id, next.id);
+        assert!(!next.claimed());
     }
 
     #[test]

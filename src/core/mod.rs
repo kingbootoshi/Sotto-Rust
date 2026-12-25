@@ -43,6 +43,10 @@ pub fn step(s: State, e: Event) -> (r: Transition)
             s.phase == Phase::Recording && r.next.phase == Phase::Idle && r.next.id == s.id,
         r.action == Action::Cancel ==> e == Event::Escape,
         r.action == Action::Begin ==> r.next.phase == Phase::Recording && s.phase != Phase::Recording,
+        s.phase == Phase::Idle && !s.pressed && s.id < u64::MAX && e == Event::Down(true,true)
+            ==> r.action == Action::Begin && r.next.pressed,
+        s.phase == Phase::Recording && s.pressed && e is Up && e->Up_0 < 450000000
+            ==> r.next.phase == Phase::Recording && !r.next.pressed && r.action == Action::None,
         r.action == Action::BeginAndStop ==> s.phase == Phase::Released && r.next.phase == Phase::Idle,
         r.action == Action::Ask ==> r.next.phase == Phase::Arming && s.phase == Phase::Idle,
         s.phase == Phase::Recording && s.pressed && e is Up ==>
@@ -145,11 +149,20 @@ pub fn post(authorized: bool, copied: bool, nonempty: bool) -> (r: bool)
     ensures r <==> authorized && copied && nonempty,
 { authorized && copied && nonempty }
 
+pub fn held_ns(down: u64, up: u64) -> (ns: u64)
+    ensures
+        up >= down ==> ns == up - down,
+        up < down ==> ns == 0,
+        (ns >= 450000000) <==> (up >= down + 450000000),
+{ if up >= down { up - down } else { 0 } }
+
 pub fn read_index(read: u64, write: u64) -> (r: u64)
-    ensures read < write ==> read <= r < write && write - r <= 8,
-        write > read + 8 ==> r == write - 6,
-        write <= read + 8 ==> r == read,
-{ if write > read && write - read > 8 { write - 6 } else { read } }
+    ensures
+        read < write ==> read <= r <= write - 1 && 1 <= write - r <= 26,
+        read < write ==> r + (write - r - 1) == write - 1,
+        write > read + 26 ==> r == write - 26,
+        write <= read + 26 ==> r == read,
+{ if write > read && write - read > 26 { write - 26 } else { read } }
 
 pub fn slot(index: u64) -> (r: usize)
     ensures r < 64, r == index % 64,
@@ -194,6 +207,38 @@ mod spots {
         runtime_assert(current.unwrap() == 42);
         let duplicate = claim(&mut slot, 2);
         runtime_assert(duplicate.is_none());
+    }
+    /// pdd_spot: a tap released before the threshold stays latched even if handled later.
+    #[test]
+    fn native_tap() {
+        let down = step(initial(), Event::Down(true, true));
+        let ns = held_ns(1000000000, 1449000000);
+        let up = step(down.next, Event::Up(ns));
+        runtime_assert(matches!(up.next.phase, Phase::Recording));
+    }
+    /// pdd_spot: the retained suffix crosses slot zero and ends at the newest level.
+    #[test]
+    fn wrapped_batch() {
+        let start = read_index(5, 66);
+        runtime_assert(start == 40);
+        let last = slot(start + 25);
+        runtime_assert(last == 1);
+    }
+    /// pdd_refute: a late handler cannot turn a 449 ms native interval into a hold.
+    #[cfg(pdd_refute = "false_hold")]
+    #[test]
+    fn false_hold() {
+        let down = step(initial(), Event::Down(true, true));
+        let ns = held_ns(1000000000, 1449000000);
+        let up = step(down.next, Event::Up(ns));
+        runtime_assert(matches!(up.action, Action::Stop));
+    }
+    /// pdd_refute: a full batch cannot stop before the latest published window.
+    #[cfg(pdd_refute = "stale_batch")]
+    #[test]
+    fn stale_batch() {
+        let start = read_index(5, 66);
+        runtime_assert(start + 25 < 65);
     }
     /// pdd_refute: a repeated callback cannot obtain a second payload.
     #[cfg(pdd_refute = "second_claim")]
