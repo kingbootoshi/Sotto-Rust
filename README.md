@@ -20,6 +20,16 @@ transcript and tells you to paste it yourself.
 - History supports search, playback, copy, retry and trash. Recovery looks
   for unfinished recordings and skips files still in use. An interrupted
   recording can only be recovered if enough readable audio reached disk.
+- When a recording stops early, Sotto copies recovered words without
+  pasting them. Check the text for gaps. The same rule applies if History
+  could not save a new transcript. Sotto skips the copy if a newer take
+  started or it sees a clipboard change since recording began. macOS
+  cannot make that last check and the copy a single operation.
+  Canceling, reopening Sotto and retrying in History never trigger this copy.
+- For long recordings, the writer requests `4 MiB` of disk space at a time
+  without adding silence to the WAV. A failed request does not stop recording.
+  If an audio write fails, Sotto keeps the readable audio and does not replay
+  the failed buffer. Capture diagnostics log fault categories and numbers only.
 - Vocabulary opens `vocabulary.txt` in the Sotto support folder. Sotto
   applies whole-word replacements after recognition, longest match first.
 - The microphone engine stays warm for `20 s`. A new recording can start
@@ -96,8 +106,9 @@ Each of ten guard removals must produce its own counterexample.
 
 Verus checks the production decisions in `src/core/mod.rs`. These include
 tap and hold timing, audio retention, claims, overlay ownership, impact,
-paste eligibility, latest-window selection, ring slots and WAV bounds.
-The gate rejects five false claims about timing, freshness and ownership.
+paste eligibility, recovery copy rules, latest-window selection, ring slots
+and WAV bounds. The gate rejects eight false claims, including recovery
+after cancellation, a newer recording or a clipboard change.
 PDD also checks the trust account, including compiler-derived equality.
 
 This is not a proof of the whole executable. The model does not prove that

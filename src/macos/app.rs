@@ -38,6 +38,7 @@ struct App {
     press_ns: u64,
     recorder: Recorder,
     active: Option<Entry>,
+    clipboard_at_start: i64,
     worker: Sender<Job>,
     pending: Vec<Option<(u64, Pending)>>,
     recovery: VecDeque<Entry>,
@@ -81,6 +82,7 @@ pub fn run(mode: Option<&str>) {
                 press_ns: 0,
                 recorder: Recorder::new(),
                 active: None,
+                clipboard_at_start: -1,
                 worker: recognition::worker(),
                 pending: Vec::new(),
                 background: u64::MAX,
@@ -212,6 +214,7 @@ impl App {
                 overlay::listen(id,self.recorder.levels());
                 sound::play("ack");
                 trace("ack_request",id);
+                self.clipboard_at_start = delivery::clipboard_version();
                 if let Err(e) = self.recorder.start(id,&mut entry) {
                     self.recorder.stop();
                     self.handle(Event::Failed(id));
@@ -249,11 +252,14 @@ impl App {
             m.recording(false);
         }
         if failed {
-            overlay::error(
-                id,
-                "Recording stopped early. Check History before using the text.",
-                3.5,
-            );
+            let message = if decision == Disposition::Discard {
+                "Recording interrupted. Not enough audio to recover."
+            } else if cancel {
+                "Recording interrupted. Check History for saved audio."
+            } else {
+                "Recording interrupted. Recovering your words…"
+            };
+            overlay::error(id, message, 3.5);
         } else if decision == Disposition::Deliver {
             sound::play("merge");
             trace("merge", id);
@@ -287,14 +293,14 @@ impl App {
         if decision != Disposition::Salvage {
             entry.duration = duration.as_secs_f64();
         }
-        let live = decision == Disposition::Deliver;
-        self.queue(
-            id,
-            entry,
-            if live { Kind::Live } else { Kind::History },
-            if live { aim } else { None },
-            None,
-        );
+        let kind = if decision == Disposition::Deliver {
+            Kind::Live
+        } else if core::rescue_take(decision, failed, aim.is_none()) {
+            Kind::Interrupted
+        } else {
+            Kind::History
+        };
+        self.queue(id, entry, kind, aim.filter(|_| kind == Kind::Live), None);
         decision
     }
     fn queue(
@@ -459,23 +465,29 @@ pub fn response(result: Response) {
             return;
         }
         Response::Saved(id, result) => (id, result, false),
-        Response::SaveFailed(id, e) => (id, Err(e), true),
+        Response::SaveFailed(id, text) => {
+            (id, text.ok_or_else(|| "No transcript saved.".into()), true)
+        }
     };
     let Some((p, owns)) = with(|a| a.complete(id)) else {
         return;
     };
-    if let Err(e) = &words {
-        eprintln!("Transcription: {e}");
+    if failed_save {
+        eprintln!("Sotto: History write failed.");
+    } else if words.is_err() {
+        eprintln!("Sotto: transcription failed.");
     }
     if let Some(done) = p.done {
-        done(words.as_ref().map(|_| ()).map_err(|_| {
-            if failed_save {
-                "Could not save the transcript. Check disk space and try again.".to_owned()
-            } else {
+        done(if failed_save {
+            Err("Could not save the transcript. Check disk space and try again.".into())
+        } else {
+            words.map(|_| ()).map_err(|_| {
                 "Sotto could not transcribe this recording. Check that the audio plays.".to_owned()
-            }
-        }));
-    } else if failed_save && (p.aim.is_none() || !owns) {
+            })
+        });
+    } else if owns && (p.kind == Kind::Interrupted || (failed_save && p.kind == Kind::Live)) {
+        delivery::after_post(move || rescue(id, words, failed_save));
+    } else if failed_save {
         if owns {
             overlay::error(
                 id,
@@ -483,14 +495,9 @@ pub fn response(result: Response) {
                 3.5,
             );
         } else {
-            with(|a| {
-                if let Some(m) = &a.menu {
-                    m.status("Could not save a transcript. Check disk space and retry in History.")
-                }
-            });
+            report_unsaved();
         }
-    }
-    if let Some(aim) = p.aim {
+    } else if let Some(aim) = p.aim {
         match words {
             Ok(text) if !text.is_empty() => delivery::after_post(move || {
                 let owns = with(|a| a.state.id == id);
@@ -501,11 +508,7 @@ pub fn response(result: Response) {
             }
             Err(_) if owns => overlay::error(
                 id,
-                if failed_save {
-                    "Could not save the transcript. Your audio is in History."
-                } else {
-                    "Transcription failed. The recording is kept in History."
-                },
+                "Transcription failed. The recording is kept in History.",
                 3.5,
             ),
             _ => (),
@@ -517,6 +520,39 @@ pub fn response(result: Response) {
     } else if p.kind == Kind::Retry || failed_save {
         with(|a| a.scan_history(false));
     }
+}
+
+fn report_unsaved() {
+    with(|a| {
+        if let Some(m) = &a.menu {
+            m.status("Could not save a transcript. Check disk space and retry in History.")
+        }
+    });
+}
+
+fn rescue(id: u64, words: Result<String, String>, failed_save: bool) {
+    let (current, start) = with(|a| (a.state.id, a.clipboard_at_start));
+    if current != id {
+        if failed_save {
+            report_unsaved();
+        }
+        return;
+    }
+    let message = match words {
+        Ok(text) if !text.is_empty() => {
+            let copied = delivery::copy_recovered(&text, id, current, start);
+            match (copied, failed_save) {
+                (true, false) => "Recording interrupted. Recovered text copied to clipboard.",
+                (true, true) => "Text copied but not saved to History. Check it before pasting.",
+                (false, false) => "Recording interrupted. Text is in History, not on the clipboard.",
+                (false, true) => "Couldn't copy or save the text. Free disk space and retry in History.",
+            }
+        }
+        _ if failed_save => "Couldn't save a transcript. Free disk space and retry in History.",
+        Ok(_) => "Recording interrupted. No words found. Audio is in History.",
+        Err(_) => "Recording interrupted. Transcription failed. Retry in History.",
+    };
+    overlay::error(id, message, 3.5);
 }
 
 fn deliver(id: u64, text: String, aim: NSPoint, owns: bool) {

@@ -1,4 +1,6 @@
 use std::cell::{Cell, RefCell};
+use std::fs::File;
+use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::ptr::NonNull;
 use std::sync::atomic::{
@@ -28,6 +30,7 @@ use objc2_foundation::{
 use sotto::core::{read_index, slot};
 
 extern "C" {
+    fn NSLog(format: *const NSString, ...);
     fn clock_gettime_nsec_np(clock: u32) -> u64;
     fn mach_absolute_time() -> u64;
 }
@@ -231,6 +234,33 @@ fn open_wave(path: &Path, rate: f64, channels: u32) -> Result<Retained<AVAudioFi
     }
 }
 
+fn log_fault(category: &'static str, code: isize) {
+    let message = NSString::from_str(&format!("Sotto capture: {category} code={code}"));
+    unsafe { NSLog(&*message) };
+}
+
+// Reserve physical blocks only. Extending the WAV's logical length would
+// make crash recovery mistake unwritten space for recorded silence.
+fn reserve_audio(file: &File) -> std::io::Result<()> {
+    let mut request = libc::fstore_t {
+        fst_flags: libc::F_ALLOCATEALL,
+        fst_posmode: libc::F_PEOFPOSMODE,
+        fst_offset: 0,
+        fst_length: RESERVE_BYTES,
+        fst_bytesalloc: 0,
+    };
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_PREALLOCATE, &mut request) } == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+const RESERVE_BYTES: i64 = 4 * 1024 * 1024;
+const INVALID_TIME: u32 = 1;
+const QUEUE_FULL: u32 = 2;
+const INVALID_FORMAT: u32 = 3;
+const MISSING_CHANNELS: u32 = 4;
+
 fn interrupt(tap: &Arc<Tap>, id: u64) {
     tap.failed.store(true, Release);
     let epoch = tap.gate.load(Acquire) & !BUSY;
@@ -265,7 +295,7 @@ struct Tap {
     published: AtomicU64,
     consumed: AtomicU64,
     ready: DispatchRetained<DispatchSemaphore>,
-    fault: AtomicBool,
+    fault: AtomicU32,
     failed: AtomicBool,
     route_changed: AtomicBool,
     // High bits are this take's host-time boundary, low bit is a callback in flight.
@@ -309,7 +339,7 @@ impl Tap {
             published: AtomicU64::new(0),
             consumed: AtomicU64::new(0),
             ready: DispatchSemaphore::new(0),
-            fault: AtomicBool::new(false),
+            fault: AtomicU32::new(0),
             failed: AtomicBool::new(false),
             route_changed: AtomicBool::new(false),
             gate: AtomicU64::new(0),
@@ -319,17 +349,18 @@ impl Tap {
     fn start_writer(
         self: &Arc<Self>,
         file: Retained<AVAudioFile>,
+        reserve: Option<File>,
         id: u64,
         epoch: u64,
     ) -> Result<JoinHandle<()>, String> {
         self.levels.reset();
-        self.fault.store(false, Relaxed);
+        self.fault.store(0, Relaxed);
         self.failed.store(false, Relaxed);
         // A spare wake from a previous batch must not look like this file closing.
         self.gate.store(ARMING, Release);
         let tap = self.clone();
         let writer = thread::Builder::new()
-            .spawn(move || tap.write_file(file, id))
+            .spawn(move || tap.write_file(file, reserve, id))
             .map_err(|e| e.to_string())?;
         self.gate.store(epoch, Release);
         Ok(writer)
@@ -370,33 +401,33 @@ impl Tap {
     }
 
     fn receive_accepted(&self, buffer: &AVAudioPCMBuffer, when: &AVAudioTime, epoch: u64) {
-        let failed = !self.publish(buffer, when, epoch);
-        if failed {
-            self.fault.store(true, Release);
+        let fault = self.publish(buffer, when, epoch);
+        if fault != 0 {
+            self.fault.store(fault, Release);
         }
         let closing = self.gate.fetch_and(!BUSY, AcqRel) == BUSY;
-        if closing || failed {
+        if closing || fault != 0 {
             self.ready.signal();
         }
     }
 
-    fn publish(&self, input: &AVAudioPCMBuffer, when: &AVAudioTime, epoch: u64) -> bool {
+    fn publish(&self, input: &AVAudioPCMBuffer, when: &AVAudioTime, epoch: u64) -> u32 {
         let total = unsafe { input.frameLength() } as usize;
         // A warm tap can deliver a buffer spanning two takes. Never put the
         // preceding take (or idle microphone audio) into the new file.
         if !unsafe { when.isHostTimeValid() } {
-            return false;
+            return INVALID_TIME;
         }
         let host = unsafe { when.hostTime() };
         let before = epoch.saturating_sub(host);
         let skip = (before as f64 * self.frames_per_tick).ceil() as usize;
         if skip >= total {
-            return true;
+            return 0;
         }
         let frames = total - skip;
         let write = self.published.load(Relaxed);
         if write.wrapping_sub(self.consumed.load(Acquire)) >= QUEUE_LEN as u64 {
-            return false;
+            return QUEUE_FULL;
         }
         let out = &self.buffers[write as usize % QUEUE_LEN].0;
         unsafe {
@@ -404,13 +435,13 @@ impl Tap {
                 || input.stride() != 1
                 || frames > out.frameCapacity() as usize
             {
-                return false;
+                return INVALID_FORMAT;
             }
             let src = input.floatChannelData();
             out.setFrameLength(frames as u32);
             let dst = out.floatChannelData();
             if src.is_null() || dst.is_null() {
-                return false;
+                return MISSING_CHANNELS;
             }
             mark_first(&self.timings.sample);
             // Both formats are planar Float32. The tap only lends these samples
@@ -426,17 +457,38 @@ impl Tap {
             let end = host.saturating_add((total as f64 / self.frames_per_tick).round() as u64);
             self.levels.push_slices(voice, self.window, end, self.frames_per_tick);
         }
-        true
+        0
     }
 
-    fn write_file(self: &Arc<Self>, file: Retained<AVAudioFile>, id: u64) {
+    fn write_file(
+        self: &Arc<Self>,
+        file: Retained<AVAudioFile>,
+        mut reserve: Option<File>,
+        id: u64,
+    ) {
+        let mut until_reserve = RESERVE_BYTES / 4;
         self.drain(id, |buffer| {
-            autoreleasepool(|_| unsafe { file.writeFromBuffer_error(buffer).is_ok() })
+            let bytes = i64::from(unsafe { buffer.frameLength() }) * i64::from(self.channels) * 4;
+            until_reserve -= bytes;
+            if until_reserve <= 0 {
+                if let Some(handle) = &reserve {
+                    if let Err(e) = reserve_audio(handle) {
+                        log_fault("reserve", e.raw_os_error().unwrap_or(-1) as isize);
+                        reserve = None;
+                    }
+                }
+                until_reserve += RESERVE_BYTES;
+            }
+            autoreleasepool(|_| unsafe { file.writeFromBuffer_error(buffer).map_err(|e| e.code()) })
         });
         unsafe { file.close() };
     }
 
-    fn drain(self: &Arc<Self>, id: u64, mut write: impl FnMut(&AVAudioPCMBuffer) -> bool) {
+    fn drain(
+        self: &Arc<Self>,
+        id: u64,
+        mut write: impl FnMut(&AVAudioPCMBuffer) -> Result<(), isize>,
+    ) {
         let mut failures = 0_u32;
         let mut read = self.consumed.load(Relaxed);
         loop {
@@ -444,20 +496,25 @@ impl Tap {
             // Test closure *before* inspecting the queue: acquiring zero includes
             // publication by the final callback, even if stop raced its copy.
             let closed = self.gate.load(Acquire) == 0;
-            if self.fault.swap(false, AcqRel) {
+            let fault = self.fault.swap(0, AcqRel);
+            if fault != 0 {
+                log_fault("tap", fault as isize);
                 interrupt(self, id);
             }
             while read != self.published.load(Acquire) {
                 let buffer = &self.buffers[read as usize % QUEUE_LEN].0;
-                if write(buffer) {
-                    mark_first(&self.timings.write);
-                    failures = 0;
-                } else {
-                    self.failed.store(true, Release);
+                if let Err(code) = write(buffer) {
+                    // AVAudioFile does not promise a failed write consumed zero frames.
+                    if !self.failed.swap(true, AcqRel) {
+                        log_fault("write", code);
+                    }
                     failures = failures.saturating_add(1);
                     if failures == 5 {
                         interrupt(self, id);
                     }
+                } else {
+                    mark_first(&self.timings.write);
+                    failures = 0;
                 }
                 read = read.wrapping_add(1);
                 self.consumed.store(read, Release);
@@ -481,6 +538,7 @@ impl Tap {
             }
             if quiet.get() >= 3 {
                 unsafe { timer.as_ref() }.invalidate();
+                log_fault("watchdog", quiet.get());
                 interrupt(&tap, id);
             }
         });
@@ -572,11 +630,19 @@ impl Engine {
     }
 
     fn start(&mut self, id: u64, entry: &mut Entry, epoch: u64, cold: bool) -> Result<(), String> {
-        let file = entry.create_wave(|path| open_wave(path, self.tap.rate, self.tap.channels))?;
+        let (file, reserve) = entry.create_wave(|path| {
+            let file = open_wave(path, self.tap.rate, self.tap.channels)?;
+            let reserve = File::options()
+                .write(true)
+                .open(path)
+                .map_err(|e| log_fault("reserve-open", e.raw_os_error().unwrap_or(-1) as isize))
+                .ok();
+            Ok((file, reserve))
+        })?;
         if let Some(timer) = self.cooldown.take() {
             timer.invalidate();
         }
-        let writer = self.tap.start_writer(file, id, epoch)?;
+        let writer = self.tap.start_writer(file, reserve, id, epoch)?;
         if cold {
             unsafe { self.device.prepare() };
             if let Err(error) = unsafe { self.device.startAndReturnError() } {
@@ -681,6 +747,7 @@ impl Recorder {
         };
         let (route_changed, failed) = engine.tap.drain_status();
         if route_changed {
+            log_fault("route-change", 1);
             *state = None;
         } else {
             let owner = Arc::downgrade(&self.owner);
@@ -768,12 +835,33 @@ mod tests {
     }
 
     #[test]
+    fn reserving_space_does_not_append_silence_or_change_samples() {
+        let (path, file) = wave(48_000.);
+        let reserve = File::options().write(true).open(&path).unwrap();
+        let before = reserve.metadata().unwrap().len();
+        reserve_audio(&reserve).unwrap();
+        assert_eq!(reserve.metadata().unwrap().len(), before);
+        let tap = tap(&file);
+        let format = unsafe { file.processingFormat() };
+        let buffer = pcm(&format, &[0.125; 16_384]);
+        let when = unsafe { AVAudioTime::timeWithHostTime(4) };
+        tap.gate.store(4, Release);
+        for _ in 0..16 {
+            tap.receive(&buffer, &when);
+        }
+        tap.close();
+        tap.write_file(file, Some(reserve), 1);
+        assert_eq!(tap.drain_status(), (false, false));
+        check_wave(&path, &vec![0.125; 16 * 16_384]);
+    }
+
+    #[test]
     fn split_pulse_replaces_preview_without_advancing_peak_or_history() {
         for rate in [16_000., 44_100., 48_000.] {
             let (path, file) = wave(rate);
             let tap = tap(&file);
             let format = unsafe { file.processingFormat() };
-            let writer = tap.start_writer(file, 1, 4).unwrap();
+            let writer = tap.start_writer(file, None, 1, 4).unwrap();
             let mut samples = vec![0.; tap.window * 2];
             samples[tap.window - 6..tap.window - 2].fill(0.125);
             let mut offset = 0;
@@ -842,7 +930,7 @@ mod tests {
         let tap = tap(&file);
         let format = unsafe { file.processingFormat() };
         let when = unsafe { AVAudioTime::timeWithHostTime(4) };
-        let writer = tap.start_writer(file, 1, 4).unwrap();
+        let writer = tap.start_writer(file, None, 1, 4).unwrap();
         tap.receive(&pcm(&format, &[0.125]), &when);
         let epoch = tap.accept().unwrap();
         tap.close();
@@ -862,7 +950,7 @@ mod tests {
         let (first, file) = wave(16_000.);
         let tap = tap(&file);
         let format = unsafe { file.processingFormat() };
-        let writer = tap.start_writer(file, 1, 4).unwrap();
+        let writer = tap.start_writer(file, None, 1, 4).unwrap();
         let old = unsafe { AVAudioTime::timeWithHostTime(4) };
         let loud = pcm(&format, &[0.75; 267]);
         tap.receive(&loud, &old);
@@ -872,7 +960,7 @@ mod tests {
 
         let (second, file) = wave(16_000.);
         let epoch = unsafe { AVAudioTime::hostTimeForSeconds(1.) } & !BUSY;
-        let writer = tap.start_writer(file, 2, epoch).unwrap();
+        let writer = tap.start_writer(file, None, 2, epoch).unwrap();
         assert_eq!(tap.levels.pop(), None);
         assert_eq!(tap.levels.preview(), None);
         tap.receive(&loud, &old);
@@ -910,7 +998,7 @@ mod tests {
         }
         assert_eq!(tap.published.load(Acquire), QUEUE_LEN as u64);
         tap.close();
-        tap.write_file(file, 1);
+        tap.write_file(file, None, 1);
         assert_eq!(tap.consumed.load(Acquire), QUEUE_LEN as u64);
         assert_ne!(tap.timings.write.load(Acquire), 0);
         assert_eq!(tap.drain_status(), (false, true));
@@ -933,9 +1021,9 @@ mod tests {
             let mut first = true;
             tap.drain(1, |buffer| {
                 if std::mem::take(&mut first) && !route_changed {
-                    return false;
+                    return Err(-40);
                 }
-                unsafe { file.writeFromBuffer_error(buffer).is_ok() }
+                unsafe { file.writeFromBuffer_error(buffer).map_err(|e| e.code()) }
             });
             unsafe { file.close() };
             assert_eq!(tap.drain_status(), (route_changed, true));
